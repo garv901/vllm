@@ -1,25 +1,28 @@
-// v3 (v2b-based): v2c math on the v2b structure: 4-warp CTA per (req, v-head), each warp stages its 32 V rows of h0 through its own
-// smem ring (chunks of 16 rows x 32 cols, STAGES deep, cp.async, XOR-swizzled 128 B rows, only __syncwarp), A fragments via LDS.128.
-// The Y tile, epilogue and flush store are per-warp (a thread owns V column tid = a row of its own warp).
-// -DMINB=4|5 (launch_bounds min CTAs/SM), -DNOEPI (trivial epilogue, timing only), -DNOFOLD (trivial flush decay, timing only).
+// ReplaySSM fp32 GDN verify for sm_100: one 4-warp CTA per (request, v-head). Each warp streams its 32 V rows of h0 through its own
+// cp.async smem ring (16 rows x 32 cols per chunk, STAGES deep, XOR-swizzled, __syncwarp only) into split-precision tf32 mma.
+// History replay, forward substitution and the flush fold reuse the same fragments; cross-warp sums run in a fixed order
+// (deterministic). Shared memory is sized so MINB=6 CTAs fit per SM at 80 registers.
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #ifndef MINB
-#define MINB 5
+#define MINB 6
 #endif
 #ifndef STAGES
 #define STAGES 2
 #endif
 typedef uint32_t u32;
 constexpr int H = 16, HV = 32, K = 128, V = 128;  // ring length R is runtime (p.R): B + 1 + num_spec
-constexpr int XS = 132, DS = 136;  // padded smem strides (words)
+// unpadded 128-word rows with XOR swizzles (saves ~0.9 KB smem): X/K rows swizzle float4 bit2 by row&1, D rows swizzle by (row&3)<<3
+__device__ __forceinline__ int xi(int r, int c) { return r * 128 + (c ^ ((r & 1) << 4)); }
+__device__ __forceinline__ int di(int r, int c) { return r * 128 + (c ^ ((r & 3) << 3)); }
+constexpr int XS = 128, DS = 128;
 __device__ __forceinline__ int rmod_r(int x, int R) { return x >= R ? (x >= 2 * R ? x - 2 * R : x - R) : x; }  // x < 3R
 #define rmod(x) rmod_r((x), R)
-
 __device__ __forceinline__ float ldparam(const void* p, int i, int bf16) {
   return bf16 ? __bfloat162float(((const __nv_bfloat16*)p)[i]) : ((const float*)p)[i];
 }
+
 struct P {
   const __nv_bfloat16* qkv; const __nv_bfloat16* a; const __nv_bfloat16* b; const void* A_log; const void* dt_bias; int param_bf16;
   float* state; float* d; float* k; float* g;
@@ -35,14 +38,9 @@ __device__ __forceinline__ void mma_tf32(float* c, u32 a0, u32 a1, u32 a2, u32 a
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 // m16n8k8 tf32x3: A rows (g, g+8) x cols (t4, t4+4) = (a0,a1,a2,a3); B (k=t4,t4+4; n=g) = (b0,b1); C (g|g+8, 2*t4+{0,1})
-#ifndef CVTSPLIT
 // tf32 hi/lo split by truncation (1 LOP + 1 FADD per element, exact residual; the tensor core ignores the low 13 mantissa bits of lo)
 __device__ __forceinline__ u32 hi_tr(float x) { return __float_as_uint(x) & 0xffffe000u; }
 __device__ __forceinline__ u32 lo_tr(float x, u32 h) { return __float_as_uint(x - __uint_as_float(h)); }
-#else
-__device__ __forceinline__ u32 hi_tr(float x) { return cvt_tf32(x); }
-__device__ __forceinline__ u32 lo_tr(float x, u32 h) { return cvt_tf32(x - __uint_as_float(h)); }
-#endif
 __device__ __forceinline__ void mma3(float* c, float a0, float a1, float a2, float a3, float b0, float b1) {
   u32 h0 = hi_tr(a0), h1 = hi_tr(a1), h2 = hi_tr(a2), h3 = hi_tr(a3), g0 = hi_tr(b0), g1 = hi_tr(b1);
   u32 l0 = lo_tr(a0, h0), l1 = lo_tr(a1, h1), l2 = lo_tr(a2, h2), l3 = lo_tr(a3, h3);
@@ -61,29 +59,29 @@ __device__ __forceinline__ float bf_hi(u32 x) { return __uint_as_float(x & 0xfff
 
 // ---- fragment helpers (lane = g*4+t4; vrow = first V row of the 16-row M-tile) ----
 // piece 4, chunk c: acc[v, x] += h0[v, 16c..16c+15] . Xs[x, 16c..]^T   (A = h0 regs a0 (row g) / a1 (row g+8))
-__device__ __forceinline__ void h0x_chunk(float* acc, const float4& A0c, const float4& A1c, const float (*Xs)[XS], int c, int g, int t4) {
-  float4 xv = *(const float4*)&Xs[g][16 * c + 4 * t4];
+__device__ __forceinline__ void h0x_chunk(float* acc, const float4& A0c, const float4& A1c, const float* Xs, int c, int g, int t4) {
+  float4 xv = *(const float4*)&Xs[xi(g, 16 * c + 4 * t4)];
   const float av0[4] = {A0c.x, A0c.y, A0c.z, A0c.w}, av1[4] = {A1c.x, A1c.y, A1c.z, A1c.w};
   const float xx[4] = {xv.x, xv.y, xv.z, xv.w};
 #pragma unroll
   for (int q = 0; q < 2; q++) mma3(acc, av0[2 * q], av1[2 * q], av0[2 * q + 1], av1[2 * q + 1], xx[2 * q], xx[2 * q + 1]);
 }
 // piece 3, chunk c: hx[j,x] += Ks[j, chunk] . Xs[x, chunk];  xxa[xr,xc] += Xs[xr, chunk] . Xs[xc, chunk] (rows 8..15 zero)
-__device__ __forceinline__ void hx_xx_chunk(float* hx, float* xxa, const float (*Ks)[XS], const float (*Xs)[XS], int c, int g, int t4) {
+__device__ __forceinline__ void hx_xx_chunk(float* hx, float* xxa, const float* Ks, const float* Xs, int c, int g, int t4) {
 #pragma unroll
   for (int q = 0; q < 2; q++) {
     const int kk = 16 * c + 4 * t4 + 2 * q;
-    float2 k0 = *(const float2*)&Ks[g][kk], k1 = *(const float2*)&Ks[g + 8][kk], xb = *(const float2*)&Xs[g][kk];
+    float2 k0 = *(const float2*)&Ks[xi(g, kk)], k1 = *(const float2*)&Ks[xi(g + 8, kk)], xb = *(const float2*)&Xs[xi(g, kk)];
     mma3(hx, k0.x, k1.x, k0.y, k1.y, xb.x, xb.y);
     mma3(xxa, xb.x, 0.f, xb.y, 0.f, xb.x, xb.y);
   }
 }
 // piece 5 / 9 A operand: D^T[v, j0..j0+7] from the d-history smem (v = vrow+g, +8)
-__device__ __forceinline__ void dT_frag(float* a, const float (*Ds)[DS], int j0, int vrow, int g, int t4) {
-  a[0] = Ds[j0 + t4][vrow + g]; a[1] = Ds[j0 + t4][vrow + g + 8]; a[2] = Ds[j0 + t4 + 4][vrow + g]; a[3] = Ds[j0 + t4 + 4][vrow + g + 8];
+__device__ __forceinline__ void dT_frag(float* a, const float* Ds, int j0, int vrow, int g, int t4) {
+  a[0] = Ds[di(j0 + t4, vrow + g)]; a[1] = Ds[di(j0 + t4, vrow + g + 8)]; a[2] = Ds[di(j0 + t4 + 4, vrow + g)]; a[3] = Ds[di(j0 + t4 + 4, vrow + g + 8)];
 }
 // piece 9, chunk c: h0 regs (A0c,A1c) <- dec*h0 + D^T . (cj * K_hist[:, chunk]); the 16 chunk columns map n -> 16c+4(n>>1)+2q+(n&1)
-__device__ __forceinline__ void fold_chunk(float4& A0c, float4& A1c, float dec, const float (*af)[4], int njs, const float (*Ks)[XS],
+__device__ __forceinline__ void fold_chunk(float4& A0c, float4& A1c, float dec, const float (*af)[4], int njs, const float* Ks,
                                            const float* Cj, int c, int g, int t4) {
   float cq[2][4];
   cq[0][0] = dec * A0c.x; cq[0][1] = dec * A0c.y; cq[0][2] = dec * A1c.x; cq[0][3] = dec * A1c.y;
@@ -95,7 +93,7 @@ __device__ __forceinline__ void fold_chunk(float4& A0c, float4& A1c, float dec, 
 #pragma unroll
       for (int q = 0; q < 2; q++) {
         const int kc = 16 * c + 4 * (g >> 1) + 2 * q + (g & 1);
-        mma3(cq[q], af[js][0], af[js][1], af[js][2], af[js][3], Ks[j0 + t4][kc] * Cj[j0 + t4], Ks[j0 + t4 + 4][kc] * Cj[j0 + t4 + 4]);
+        mma3(cq[q], af[js][0], af[js][1], af[js][2], af[js][3], Ks[xi(j0 + t4, kc)] * Cj[j0 + t4], Ks[xi(j0 + t4 + 4, kc)] * Cj[j0 + t4 + 4]);
       }
     }
   }
@@ -105,8 +103,8 @@ __device__ __forceinline__ void fold_chunk(float4& A0c, float4& A1c, float dec, 
 
 
 // h0x with the X columns pre-scaled by eg = exp(Gx[x]) (x = g of this lane): acc[v,x] += eg_x * (h0[v, chunk] . X[x, chunk])
-__device__ __forceinline__ void h0x_chunk_e(float* acc, const float4& A0c, const float4& A1c, const float (*Xs)[XS], int c, float eg, int g, int t4) {
-  float4 xv = *(const float4*)&Xs[g][16 * c + 4 * t4];
+__device__ __forceinline__ void h0x_chunk_e(float* acc, const float4& A0c, const float4& A1c, const float* Xs, int c, float eg, int g, int t4) {
+  float4 xv = *(const float4*)&Xs[xi(g, 16 * c + 4 * t4)];
   const float av0[4] = {A0c.x, A0c.y, A0c.z, A0c.w}, av1[4] = {A1c.x, A1c.y, A1c.z, A1c.w};
   const float xx[4] = {xv.x * eg, xv.y * eg, xv.z * eg, xv.w * eg};
 #pragma unroll
@@ -126,7 +124,7 @@ __device__ __forceinline__ void mma3p(float* c, const u32* ah, const u32* al, fl
 }
 // flush fold on a chunk held in registers (pre-split A = D^T hi/lo; B = cj*K_hist from smem, split on the fly)
 __device__ __forceinline__ void fold_chunk3(float4& A0c, float4& A1c, float dec, const u32 (*ah)[4], const u32 (*al)[4], int njs,
-                                            const float (*Ks)[XS], const float* Cj, int c, int g, int t4) {
+                                            const float* Ks, const float* Cj, int c, int g, int t4) {
   float cq[2][4];
   cq[0][0] = dec * A0c.x; cq[0][1] = dec * A0c.y; cq[0][2] = dec * A1c.x; cq[0][3] = dec * A1c.y;
   cq[1][0] = dec * A0c.z; cq[1][1] = dec * A0c.w; cq[1][2] = dec * A1c.z; cq[1][3] = dec * A1c.w;
@@ -137,7 +135,8 @@ __device__ __forceinline__ void fold_chunk3(float4& A0c, float4& A1c, float dec,
 #pragma unroll
       for (int q = 0; q < 2; q++) {
         const int kc = 16 * c + 4 * (g >> 1) + 2 * q + (g & 1);
-        mma3p(cq[q], ah[js], al[js], Ks[j0 + t4][kc] * Cj[j0 + t4], Ks[j0 + t4 + 4][kc] * Cj[j0 + t4 + 4]);
+        mma3p(cq[q], ah[js], al[js], 
+                Ks[xi(j0 + t4, kc)] * Cj[j0 + t4], Ks[xi(j0 + t4 + 4, kc)] * Cj[j0 + t4 + 4]);
       }
     }
   }
@@ -145,8 +144,8 @@ __device__ __forceinline__ void fold_chunk3(float4& A0c, float4& A1c, float dec,
   A1c = make_float4(cq[0][2], cq[0][3], cq[1][2], cq[1][3]);
 }
 // exact-B h0x: X is raw bf16 (exact in tf32), only A (h0) is split: 2 mma per k8 step
-__device__ __forceinline__ void h0x_chunk_x(float* acc, const float4& A0c, const float4& A1c, const float (*Xs)[XS], int c, int g, int t4) {
-  float4 xv = *(const float4*)&Xs[g][16 * c + 4 * t4];
+__device__ __forceinline__ void h0x_chunk_x(float* acc, const float4& A0c, const float4& A1c, const float* Xs, int c, int g, int t4) {
+  float4 xv = *(const float4*)&Xs[xi(g, 16 * c + 4 * t4)];
   const float av0[4] = {A0c.x, A0c.y, A0c.z, A0c.w}, av1[4] = {A1c.x, A1c.y, A1c.z, A1c.w};
   const float xx[4] = {xv.x, xv.y, xv.z, xv.w};
 #pragma unroll
@@ -171,14 +170,16 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
 
-constexpr int SLOTF = 16 * 32;  // floats per ring slot: 16 rows x 32 cols, rows XOR-swizzled in float4 units
+constexpr int KCW = 32;   // ring slot = 16 rows x 32 cols, rows XOR-swizzled in float4 units
+constexpr int SLOTF = 16 * KCW, NCC = KCW / 16, CPM = 128 / KCW, NCI = 2 * CPM;
 constexpr int YW = 36;          // per-warp Y tile row stride (bank-conflict-free)
 
 __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(const P p) {
+  const int R = p.R;
   extern __shared__ __align__(16) float ring_all[];
-  __shared__ __align__(16) float Xs[8][XS];
-  __shared__ __align__(16) float Ks[16][XS];
-  __shared__ __align__(16) float Ds[16][DS];
+  __shared__ __align__(16) float Xs[8 * XS];
+  __shared__ __align__(16) float Ks[16 * XS];
+  __shared__ __align__(16) float Ds[16 * DS];
   __shared__ float Ws[8][16], XXs[8][8];
   __shared__ float Nm[8];
   __shared__ float Gx[4], Gl[4], Bt[4], Ghs[16], Cj[16], Gst;
@@ -219,14 +220,9 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
   };
 #pragma unroll
   for (int ci = 0; ci < STAGES; ci++) issue(ci);
-#ifdef PF
-  if (lane == 0)
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(h0 + (size_t)(32 * w) * 128), "r"(16384) : "memory");
-#endif
 
   const int start = p.ring_start[(long long)slot * p.s_rs];
   const int committed = p.ncom[(long long)slot * p.s_nc];
-  const int R = p.R;
   const bool flush = committed + ntok > p.window;
   const long long gb = (long long)slot * p.s_g + (long long)hv * R;
   const long long db = (long long)slot * p.s_d + (long long)hv * R * V;
@@ -237,8 +233,8 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
     const int j = w + 4 * r;
     const bool ok = j < committed;
     const int rr = ok ? rmod(start + j) : 0;
-    cp16z(&Ds[j][4 * lane], p.d + db + (long long)rr * V + 4 * lane, ok);
-    cp16z(&Ks[j][4 * lane], p.k + kb + (long long)rr * K + 4 * lane, ok);
+    cp16z(&Ds[di(j, 4 * lane)], p.d + db + (long long)rr * V + 4 * lane, ok);
+    cp16z(&Ks[xi(j, 4 * lane)], p.k + kb + (long long)rr * K + 4 * lane, ok);
   }
   cp_commit();
   Ws[tid >> 4][tid & 15] = 0.f;
@@ -278,24 +274,25 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
       if (isk && (hv & 1) == 0)
         *(float4*)(p.k + kb + (long long)rmod(start + committed + w) * K + lane * 4) = make_float4(x.x * nm, x.y * nm, x.z * nm, x.w * nm);
     } else if (lane == 0) Nm[4 * isk + w] = 0.f;
-    *(float4*)&Xs[4 * isk + w][lane * 4] = x;
+    *(float4*)&Xs[xi(4 * isk + w, lane * 4)] = x;
   }
   cp_wait<0>();   // history (and the first h0 chunks) landed
   __syncthreads();
 
   {  // piece 3: k16 chunks w, w+4 per warp; partials accumulated into Ws / XXs with shared atomics
     float hx[4] = {0.f, 0.f, 0.f, 0.f}, xxa[4] = {0.f, 0.f, 0.f, 0.f};
-#ifndef NOP3
     hx_xx_chunk(hx, xxa, Ks, Xs, w, g, t4);
     hx_xx_chunk(hx, xxa, Ks, Xs, w + 4, g, t4);
-#else
-    hx[0] = Ks[tid & 15][tid]; xxa[0] = Xs[tid & 7][tid];
-#endif
-    atomicAdd(&Ws[2 * t4][g], hx[0]); atomicAdd(&Ws[2 * t4 + 1][g], hx[1]);
-    atomicAdd(&Ws[2 * t4][g + 8], hx[2]); atomicAdd(&Ws[2 * t4 + 1][g + 8], hx[3]);
-    atomicAdd(&XXs[g][2 * t4], xxa[0]); atomicAdd(&XXs[g][2 * t4 + 1], xxa[1]);
+    // deterministic: warps add their partials in fixed order 0,1,2,3 (Ws/XXs are zero-initialised, 0 + p0 is exact)
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+      if (w == r) {
+        Ws[2 * t4][g] += hx[0]; Ws[2 * t4 + 1][g] += hx[1]; Ws[2 * t4][g + 8] += hx[2]; Ws[2 * t4 + 1][g + 8] += hx[3];
+        XXs[g][2 * t4] += xxa[0]; XXs[g][2 * t4 + 1] += xxa[1];
+      }
+      __syncthreads();
+    }
   }
-  __syncthreads();
   {
     const int x = tid >> 4, j = tid & 15;
     Ws[x][j] = j < committed ? expf(Gx[x & 3] - Ghs[j]) * Nm[x] * Ws[x][j] : 0.f;
@@ -310,10 +307,10 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
   u32 ah[2][4], al[2][4];
   float vt4[4];
 #pragma unroll
-  for (int ci = 0; ci < 8; ci++) {
-    const int mt = ci >> 2, cb = 2 * (ci & 3);
+  for (int ci = 0; ci < NCI; ci++) {
+    const int mt = ci / CPM, cl = ci % CPM, cb = NCC * cl;
     const int vrow = 32 * w + 16 * mt;
-    if ((ci & 3) == 0) {  // replay D^T W^T initializes the Y accumulators (needs no h0)
+    if (cl == 0) {  // replay D^T W^T initializes the Y accumulators (needs no h0)
       acc[0] = acc[1] = acc[2] = acc[3] = 0.f; accH[0] = accH[1] = accH[2] = accH[3] = 0.f;
 #pragma unroll
       for (int js = 0; js < 2; js++) {
@@ -321,15 +318,11 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
           float af[4];
           dT_frag(af, Ds, 8 * js, vrow, g, t4);
           split4(ah[js], al[js], af);
-#ifndef NOREP
           mma3p(acc, ah[js], al[js], Ws[g][8 * js + t4], Ws[g][8 * js + t4 + 4]);
-#else
-          acc[0] += af[0] + af[1] + af[2] + af[3] + Ws[g][8 * js + t4];
-#endif
         }
       }
     }
-    if (ci == 7) {  // epilogue operand v, issued early
+    if (ci == NCI - 1) {  // epilogue operand v, issued early
 #pragma unroll
       for (int t = 0; t < 4; t++) vt4[t] = t < ntok ? __bfloat162float(p.qkv[(bos + t) * p.s_qkv + 2 * H * K + hv * V + tid]) : 0.f;
     }
@@ -338,7 +331,7 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
     const float* sl = ring + (ci % STAGES) * SLOTF;
     float4 a0[2], a1[2];
 #pragma unroll
-    for (int cc = 0; cc < 2; cc++) {
+    for (int cc = 0; cc < NCC; cc++) {
       const int f = (4 * cc + t4) ^ ((g & 1) << 2);
       a0[cc] = *(const float4*)(sl + g * 32 + 4 * f);
       a1[cc] = *(const float4*)(sl + (g + 8) * 32 + 4 * f);
@@ -346,22 +339,17 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
     __syncwarp();   // slot fully read: refill it
     issue(ci + STAGES);
 #pragma unroll
-    for (int cc = 0; cc < 2; cc++) h0x_chunk_x(accH, a0[cc], a1[cc], Xs, cb + cc, g, t4);
+    for (int cc = 0; cc < NCC; cc++) h0x_chunk_x(accH, a0[cc], a1[cc], Xs, cb + cc, g, t4);
     if (flush) {
 #pragma unroll
-      for (int cc = 0; cc < 2; cc++) {
-#ifndef NOFOLD
+      for (int cc = 0; cc < NCC; cc++) {
         fold_chunk3(a0[cc], a1[cc], dec, ah, al, njs, Ks, Cj, cb + cc, g, t4);
-#else
-        const float dd = committed > 0 ? __expf(Gst) : 1.f;
-        a0[cc].x *= dd; a0[cc].y *= dd; a0[cc].z *= dd; a0[cc].w *= dd; a1[cc].x *= dd; a1[cc].y *= dd; a1[cc].z *= dd; a1[cc].w *= dd;
-#endif
-        float* gp = h0 + (size_t)(vrow + g) * 128 + 32 * (ci & 3) + 16 * cc + 4 * t4;
+        float* gp = h0 + (size_t)(vrow + g) * 128 + 16 * (cb + cc) + 4 * t4;
         *(float4*)gp = a0[cc];
         *(float4*)(gp + 8 * 128) = a1[cc];
       }
     }
-    if ((ci & 3) == 3) {
+    if (cl == CPM - 1) {
       acc[0] += sc0 * accH[0]; acc[1] += sc1 * accH[1]; acc[2] += sc0 * accH[2]; acc[3] += sc1 * accH[3];
       if (mt == 0) { y0[0] = acc[0]; y0[1] = acc[1]; y0[2] = acc[2]; y0[3] = acc[3]; }
     }
@@ -377,7 +365,6 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
   }
   __syncwarp();
 
-#ifndef NOEPI
   {  // pieces 6/7/8: thread = V column tid (a row of this warp's own tile)
     const int v = tid, vl = lane;
     float Dd[4], e[4][4];
@@ -405,18 +392,6 @@ __global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(c
     }
   }
   if (tid < ntok) p.g[gb + rmod(start + committed + tid)] = flush ? Gl[tid] : Gx[tid];
-#else
-  {
-    float s = Gx[0] + Gl[1] + Bt[2] + Ghs[3] + Cj[4] + Gst + Ws[tid & 7][tid & 15] + XXs[tid & 7][(tid >> 3) & 7] + vt4[0];
-    for (int t = 0; t < 4; t++) if (t < ntok) {
-      float o = Yw[t * YW + lane];
-      if (s == 12345.f) o += 1.f;
-      p.out[((bos + t) * HV + hv) * V + tid] = __float2bfloat16_rn(o);
-      p.d[db + (long long)rmod(start + committed + t) * V + tid] = Yw[(4 + t) * YW + lane];
-    }
-    if (tid < ntok) p.g[gb + rmod(start + committed + tid)] = (flush ? 0.f : Gst) - 0.1f * (tid + 1);
-  }
-#endif
 }
 
 extern "C" int verify_launch(const void* qkv, const void* a, const void* b, const void* A_log, const void* dt_bias, void* state, void* d,

@@ -50,6 +50,11 @@ CASES = [
         for name, dtype in [("bf16", torch.bfloat16), ("fp16", torch.float16)]
         for block_v in (32, 64, 128)
     ),
+    # The large-grid 16-bit tier on Blackwell: 64 value columns on 2 warps.
+    *(
+        pytest.param(dtype, ("tile", 64, 2), 1.0, id=f"{name}-tile64-w2")
+        for name, dtype in [("bf16", torch.bfloat16), ("fp16", torch.float16)]
+    ),
 ]
 
 
@@ -235,3 +240,18 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+@pytest.mark.parametrize(
+    ("blackwell", "state_fp32", "rows", "expected"),
+    [
+        (True, False, 512, ("tile", 64, 2)),
+        (True, False, 4, ("tile", 64, 4)),
+        (True, True, 512, ("fp32", 128, 8, 8, 3)),
+        (False, False, 512, ("tile", 128, 4)),
+    ],
+)
+def test_gdn_verify_tile_tiers(blackwell, state_fp32, rows, expected):
+    from vllm.model_executor.layers.mamba.ops.replayssm_config import _gdn_verify
+
+    assert _gdn_verify(blackwell, rows * 32, K, V, 4, state_fp32) == expected

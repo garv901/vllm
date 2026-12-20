@@ -619,8 +619,8 @@ def gdn_replayssm_verify_variant(
 ) -> tuple:
     """The kernel and launch config `gdn_replayssm_verify` runs for
     `num_requests` rows: `("fp32", block_v, block_k, block_k_fold, num_stages)`
-    for the fp32 FMA kernel or `("tile", block_v)` for the whole-tile kernel
-    (tiers in `replayssm_config`). The warmup compiles every variant."""
+    for the fp32 FMA kernel or `("tile", block_v, num_warps)` for the
+    whole-tile kernel (tiers in `replayssm_config`). The warmup compiles every variant."""
     return get_replayssm_config(
         "gdn_verify",
         num_state_heads=num_requests * num_v_heads,
@@ -763,6 +763,7 @@ def gdn_replayssm_verify(
         return
 
     block_v = variant[1]
+    num_warps = variant[2] if len(variant) > 2 else 4
     _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
         *args,
         **shape,
@@ -771,7 +772,7 @@ def gdn_replayssm_verify(
         STATE_FP32=state_fp32,
         STATE_BF16=state.dtype == torch.bfloat16,
         RING_FP32=ring_fp32,
-        num_warps=4,
+        num_warps=num_warps,
         num_stages=1,
     )
 

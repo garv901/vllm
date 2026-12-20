@@ -88,12 +88,17 @@ GDN_VERIFY_FP32_TIERS = {
     True: ((1023, None), (None, (128, 8, 8, 3))),
     False: ((511, None), (1023, (64, 8, 8, 3)), (None, (128, 8, 8, 3))),
 }
-# Whole-tile kernel block_v, keyed on fp32 state (the same on B200 and H200);
-# None is the whole head. Wider tiles win once the grid fills the GPU; fp32
-# states keep lo tiles and fp32 rings in registers and stay at 64.
+# Whole-tile kernel (block_v, num_warps), keyed on (Blackwell, fp32 state);
+# block_v None is the whole head. Wider tiles win once the grid fills the GPU;
+# fp32 states keep lo tiles and fp32 rings in registers and stay at 64. On
+# Blackwell a 16-bit state (16-bit rings) with a large grid runs best at 64
+# value columns on 2 warps (B200, 256-1024 rows: 1.2-1.4x over the whole head
+# on 4 warps).
 GDN_VERIFY_TILE_TIERS = {
-    True: ((64, 32), (None, 64)),
-    False: ((64, 32), (128, 64), (None, None)),
+    (True, True): ((64, (32, 4)), (None, (64, 4))),
+    (True, False): ((64, (32, 4)), (128, (64, 4)), (None, (64, 2))),
+    (False, True): ((64, (32, 4)), (None, (64, 4))),
+    (False, False): ((64, (32, 4)), (128, (64, 4)), (None, (None, 4))),
 }
 
 
@@ -113,8 +118,10 @@ def _gdn_verify(
         if cfg is not None:
             block_v, block_k, block_k_fold, num_stages = cfg
             return ("fp32", min(block_v, head_v_dim), block_k, block_k_fold, num_stages)
-    tiers = GDN_VERIFY_TILE_TIERS[state_fp32]
-    return ("tile", min(_tier(tiers, num_state_heads) or head_v_dim, head_v_dim))
+    block_v, num_warps = _tier(
+        GDN_VERIFY_TILE_TIERS[(is_blackwell, state_fp32)], num_state_heads
+    )
+    return ("tile", min(block_v or head_v_dim, head_v_dim), num_warps)
 
 
 def get_replayssm_config(kernel: str, **shape) -> tuple:
@@ -126,7 +133,7 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     heads; for "gdn_verify", `num_state_heads` = verify rows x value heads,
     `head_k_dim`, `head_v_dim`, `query_len` = tokens per row and `state_fp32`,
     returning `("fp32", block_v, block_k, block_k_fold, num_stages)` or
-    `("tile", block_v)`); hardware is auto-detected.
+    `("tile", block_v, num_warps)`); hardware is auto-detected.
     """
     bw = _is_blackwell()
     if kernel == "mamba2_output_only":

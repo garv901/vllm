@@ -29,8 +29,12 @@ import torch
 
 from vllm.model_executor.layers.mamba import mamba_utils as layer_mamba_utils
 from vllm.platforms import current_platform
+from vllm.triton_utils import triton
 from vllm.v1.worker.mamba_utils import (
+    _COPY_REQ_LANES,
     _TEMPORAL_TILES,
+    compact_postprocess_work_kernel,
+    compact_precopy_work_kernel,
     postprocess_mamba_fused_kernel,
     precopy_mamba_align_fused_kernel,
 )
@@ -301,6 +305,115 @@ def test_v2_postprocess_indexes_block_tables_by_req_slot(conv_state_dim_first):
     )
     torch.accelerator.synchronize()
 
+    for layer in range(NUM_LAYERS):
+        torch.testing.assert_close(convs[layer], conv_ref[layer], rtol=0, atol=0)
+        torch.testing.assert_close(ssms[layer], ssm_ref[layer], rtol=0, atol=0)
+
+
+@_parametrize("conv_state_dim_first", [False, True])
+@_parametrize("num_reqs", [1, 16, 300])
+@_parametrize("active_frac", [0.0, 0.1, 1.0])
+@_parametrize("precopy", [True, False])
+@_cuda_required
+def test_work_list_copy_matches_reference(
+    num_reqs, active_frac, precopy, conv_state_dim_first
+):
+    """The compacted work-list launch (few request lanes striding over the
+    requests that need a copy) is bit-identical to the reference copy for
+    mixes of active and idle requests, including none and all active."""
+    device = torch.device("cuda")
+    torch.manual_seed(num_reqs)
+    max_num_reqs = num_reqs + 5
+    num_blocks = num_reqs * MAX_COLS + 1
+    bt = torch.arange(1, num_blocks, dtype=torch.int32, device=device).view(
+        num_reqs, MAX_COLS
+    )
+    active = torch.rand(num_reqs, device=device) < active_frac
+    if active_frac == 1.0:
+        active[:] = True
+    bias = torch.randint(0, 3, (num_reqs,), dtype=torch.int32, device=device)
+    # Active rows cross from col 3 to col 0; idle rows are fresh or stay put.
+    fresh = torch.rand(num_reqs, device=device) < 0.5
+    src_col = torch.where(
+        active, 3, torch.where(fresh, -1, 0)
+    ).to(torch.int32)
+    dst_col = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+    idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=device).flip(0)
+
+    convs, ssms = _build_state(num_blocks, device, conv_state_dim_first)
+    base, blk_stride, elem, inner, width, group, drc, drs = _build_meta(
+        convs, ssms, device, conv_state_dim_first
+    )
+    bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
+    work_list = torch.full((max_num_reqs,), 7, dtype=torch.int32, device=device)
+    grid = (min(num_reqs, _COPY_REQ_LANES), NUM_LAYERS * 2, _TEMPORAL_TILES)
+    block_size = 8
+
+    if precopy:
+        # The kernels index the per-request arrays and the block table by
+        # request slot, so the reference runs in slot order.
+        conv_ref, ssm_ref = _reference(
+            convs, ssms, bt.cpu(), src_col.cpu(), dst_col.cpu(), bias.cpu(),
+            num_reqs, conv_state_dim_first,
+        )  # fmt: skip
+        compact_precopy_work_kernel[(1,)](
+            dst_col, src_col, idx_mapping, work_list, num_reqs,
+            HAS_IDX_MAPPING=True,
+            MAX_NUM_REQS=max_num_reqs,
+            BLOCK_SIZE=triton.next_power_of_2(max_num_reqs),
+        )  # fmt: skip
+        precopy_mamba_align_fused_kernel[grid](
+            dst_col, src_col, bias, bt_ptrs, bt.stride(0), base, blk_stride,
+            elem, inner, width, group, drc, drs, idx_mapping, num_reqs,
+            COPY_BLOCK_SIZE=1024,
+            CONV_STATE_DIM_FIRST=conv_state_dim_first,
+            HAS_IDX_MAPPING=True,
+            TEMPORAL_TILES=_TEMPORAL_TILES,
+            work_list_ptr=work_list,
+            HAS_WORK_LIST=True,
+        )  # fmt: skip
+    else:
+        # Postprocess: active rows reach a block boundary at new_num_computed
+        # = 8 with num_accepted = bias + 1 running from state_idx 3.
+        num_accepted = (bias + 1).to(torch.int32)
+        new_num_computed = torch.where(active, 8, 5).to(torch.int32)
+        state_idx = src_col.clone()
+        state_idx[~active] = 0
+        ref_src = torch.where(active, 3, -1).to(torch.int32).cpu()
+        # Running position 8 - accepted + 1, aligned position 8: copy bias is
+        # accepted - 1.
+        ref_bias = torch.where(active, bias, 0).to(torch.int32).cpu()
+        conv_ref, ssm_ref = _reference(
+            convs, ssms, bt.cpu(), ref_src, dst_col.cpu(), ref_bias,
+            num_reqs, conv_state_dim_first,
+        )  # fmt: skip
+        accepted_snapshot = num_accepted.clone()
+        compact_postprocess_work_kernel[(1,)](
+            accepted_snapshot, state_idx, new_num_computed, idx_mapping,
+            work_list, num_reqs,
+            block_size=block_size,
+            MAX_NUM_REQS=max_num_reqs,
+            BLOCK_SIZE=triton.next_power_of_2(max_num_reqs),
+        )  # fmt: skip
+        postprocess_mamba_fused_kernel[grid](
+            accepted_snapshot, state_idx, None, new_num_computed, None,
+            bt_ptrs, bt.stride(0), base, blk_stride, elem, inner, width, group,
+            drc, drs, num_accepted, idx_mapping, num_reqs,
+            block_size=block_size,
+            COPY_BLOCK_SIZE=1024,
+            CONV_STATE_DIM_FIRST=conv_state_dim_first,
+            HAS_IDX_MAPPING=True,
+            PRECOMPUTED_NEW_COMPUTED=True,
+            TEMPORAL_TILES=_TEMPORAL_TILES,
+            work_list_ptr=work_list,
+            HAS_WORK_LIST=True,
+        )  # fmt: skip
+    torch.accelerator.synchronize()
+
+    wl = work_list.cpu().tolist()
+    n_active = int(active.sum())
+    assert (wl[n_active] == -1) if n_active < max_num_reqs else True
+    assert all(w == -1 for w in wl[n_active:])
     for layer in range(NUM_LAYERS):
         torch.testing.assert_close(convs[layer], conv_ref[layer], rtol=0, atol=0)
         torch.testing.assert_close(ssms[layer], ssm_ref[layer], rtol=0, atol=0)

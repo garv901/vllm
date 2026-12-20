@@ -734,8 +734,8 @@ def gdn_replayssm_verify(
     )
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
-def _gdn_replayssm_materialize_kernel(
+@triton.jit
+def _materialize_request(
     state_ptrs,
     state_slot_strides,
     d_cache_ptrs,
@@ -748,8 +748,9 @@ def _gdn_replayssm_materialize_kernel(
     dst_slots_ptr,
     ring_start_ptr,
     replay_prefix_len_ptr,
-    active_request_indices_ptr,
-    num_reqs,
+    req,
+    pid_l,
+    pid_hv,
     STATE_DTYPE: tl.constexpr,
     RING_DTYPE: tl.constexpr,
     MAX_NUM_REQS: tl.constexpr,
@@ -766,14 +767,8 @@ def _gdn_replayssm_materialize_kernel(
 ):
     """Write `src`'s checkpoint advanced by a ring prefix into `dst`.
 
-    One program per (active request, layer, value head x value tile).
+    One (request, layer, value head x value tile) work item.
     """
-    pid_r = tl.program_id(0)
-    pid_l = tl.program_id(1)
-    pid_hv = tl.program_id(2)
-    req = tl.load(active_request_indices_ptr + pid_r)
-    if req < 0:
-        return
     src = tl.load(src_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
     dst = tl.load(dst_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
     if (src == PAD_SLOT_ID) | (dst == PAD_SLOT_ID):
@@ -828,6 +823,93 @@ def _gdn_replayssm_materialize_kernel(
     tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
 
 
+@triton.jit(do_not_specialize=["num_reqs"])
+def _gdn_replayssm_materialize_kernel(
+    state_ptrs,
+    state_slot_strides,
+    d_cache_ptrs,
+    d_cache_slot_strides,
+    k_cache_ptrs,
+    k_cache_slot_strides,
+    g_cache_ptrs,
+    g_cache_slot_strides,
+    src_slots_ptr,
+    dst_slots_ptr,
+    ring_start_ptr,
+    replay_prefix_len_ptr,
+    active_request_indices_ptr,
+    num_reqs,
+    STATE_DTYPE: tl.constexpr,
+    RING_DTYPE: tl.constexpr,
+    MAX_NUM_REQS: tl.constexpr,
+    R: tl.constexpr,
+    BH: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    DOT_DTYPE: tl.constexpr,
+    RING_FP32: tl.constexpr,
+    PAD_SLOT_ID: tl.constexpr,
+):
+    """Publish each active request's prefix state, one lane per program row.
+
+    `active_request_indices` is compacted: active requests come first, then
+    `-1`. The grid has only a few request rows, and each program
+    strides over the list and stops at the first `-1`, so a step with few or no
+    boundary crossings launches (almost) no idle programs. The launch shape is
+    host-constant, which keeps it CUDA-graph safe.
+
+    Grid: (request lanes, layer, value head x value tile).
+    """
+    pid_l = tl.program_id(1)
+    pid_hv = tl.program_id(2)
+    num_lanes = tl.num_programs(0)
+    i = tl.program_id(0)
+    while i < num_reqs:
+        req = tl.load(active_request_indices_ptr + i)
+        if req >= 0:
+            _materialize_request(
+                state_ptrs,
+                state_slot_strides,
+                d_cache_ptrs,
+                d_cache_slot_strides,
+                k_cache_ptrs,
+                k_cache_slot_strides,
+                g_cache_ptrs,
+                g_cache_slot_strides,
+                src_slots_ptr,
+                dst_slots_ptr,
+                ring_start_ptr,
+                replay_prefix_len_ptr,
+                req,
+                pid_l,
+                pid_hv,
+                STATE_DTYPE,
+                RING_DTYPE,
+                MAX_NUM_REQS,
+                R,
+                BH,
+                H,
+                HV,
+                K,
+                V,
+                BV,
+                DOT_DTYPE,
+                RING_FP32,
+                PAD_SLOT_ID,
+            )
+            i += num_lanes
+        else:
+            i = num_reqs
+
+
+# Request rows launched by the materialize kernel; each strides over the
+# compacted active-request list.
+_MATERIALIZE_REQ_LANES = 4
+
+
 def gdn_replayssm_materialize(
     state_ptrs: torch.Tensor,
     state_slot_strides: torch.Tensor,
@@ -865,7 +947,11 @@ def gdn_replayssm_materialize(
         return
     block_v = min(head_v_dim, 64)
     ring_fp32 = ring_dtype == torch.float32
-    grid = (num_reqs, num_layers, num_v_heads * (head_v_dim // block_v))
+    grid = (
+        min(num_reqs, _MATERIALIZE_REQ_LANES),
+        num_layers,
+        num_v_heads * (head_v_dim // block_v),
+    )
     _gdn_replayssm_materialize_kernel[grid](
         state_ptrs,
         state_slot_strides,

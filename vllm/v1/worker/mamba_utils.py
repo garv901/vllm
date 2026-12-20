@@ -37,6 +37,10 @@ logger = init_logger(__name__)
 # microbenchmarks
 _TEMPORAL_TILES = 16
 
+# Request rows of the state-copy launches that stride over the compacted work
+# list of requests with a copy to do.
+_COPY_REQ_LANES = 8
+
 
 @triton.jit(do_not_specialize=["num_requests"])
 def get_aligned_state_indices_multi_group_kernel(
@@ -367,8 +371,11 @@ def _copy_mamba_state_block(
     )
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
-def postprocess_mamba_fused_kernel(
+@triton.jit
+def _postprocess_mamba_request(
+    batch_idx,
+    state_idx,
+    tile_idx,
     # Decision inputs (per-request)
     num_accepted_tokens_ptr,
     mamba_state_idx_ptr,
@@ -433,9 +440,6 @@ def postprocess_mamba_fused_kernel(
     The kernel indexes directly into pre-flattened metadata arrays using
     program_id(1). The grid dimensions encode the total state count.
     """
-    batch_idx = tl.program_id(0)
-    state_idx = tl.program_id(1)
-    tile_idx = tl.program_id(2)
 
     # Bounds check
     if batch_idx >= num_reqs:
@@ -514,6 +518,146 @@ def postprocess_mamba_fused_kernel(
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
+def postprocess_mamba_fused_kernel(
+    # Decision inputs (per-request)
+    num_accepted_tokens_ptr,
+    mamba_state_idx_ptr,
+    num_scheduled_tokens_ptr,
+    num_computed_tokens_ptr,
+    num_draft_tokens_ptr,
+    # Per-group block table base addresses: int64[num_groups]. Each entry is
+    # the data_ptr of that group's persistent [max_reqs, max_blocks] int32
+    # block table.
+    block_table_ptrs_ptr,
+    block_table_stride_req: tl.int64,  # stride between requests (in elements)
+    # Mamba state metadata, flattened across all layer/state tensors. Different
+    # Mamba groups may contribute different numbers of state tensors.
+    state_base_addrs_ptr,  # base address of each state tensor
+    state_block_strides_ptr,  # bytes per block for each state
+    state_elem_sizes_ptr,  # element size for each state
+    state_inner_sizes_ptr,  # number of elements in inner dimensions
+    state_conv_widths_ptr,  # conv width for conv states (0 for temporal)
+    state_group_indices_ptr,  # maps state_idx to group index in block table
+    # DS conv row metadata. Zero keeps the single-region copy path.
+    state_dim_row_count_ptr,  # int32: per-block dim row count for DS conv
+    state_dim_row_stride_ptr,  # int64: bytes between rows for DS conv
+    # Output: num_accepted_tokens update (for src==dst case)
+    num_accepted_tokens_out_ptr,
+    # Optional: batch_idx -> req_idx mapping (V2 model runner / PP). The
+    # per-request decision arrays and the block tables are both in
+    # req-state-slot order.
+    idx_mapping_ptr,
+    # Runtime parameter (varies per batch - NOT constexpr to avoid recompilation)
+    num_reqs,
+    # Compile-time constants (fixed after model initialization)
+    # block_size: determined by model config, constant for all invocations
+    block_size: tl.constexpr,
+    # COPY_BLOCK_SIZE: fixed tuning parameter for memory copy loop
+    COPY_BLOCK_SIZE: tl.constexpr,
+    CONV_STATE_DIM_FIRST: tl.constexpr,
+    # HAS_IDX_MAPPING: when True, program_id(0) is a batch index resolved to a
+    # req-state slot via idx_mapping_ptr (V2). When False, it is the req index.
+    HAS_IDX_MAPPING: tl.constexpr = False,
+    # PRECOMPUTED_NEW_COMPUTED: when True, num_computed_tokens_ptr already holds
+    # the post-step new_num_computed value (V2 supplies the advanced count).
+    PRECOMPUTED_NEW_COMPUTED: tl.constexpr = False,
+    # ReplaySSM trackers migrate temporal state through their ring materializer.
+    # Skip the generic temporal copy in that case so it cannot overwrite the
+    # ReplaySSM-owned transition; canonical convolution state still needs the
+    # generic snapshot at the same block boundary.
+    SKIP_TEMPORAL_STATE_COPY: tl.constexpr = False,
+    # TEMPORAL_TILES: when > 1, the temporal copy body is partitioned across
+    # TEMPORAL_TILES CTAs along the u64 inner range. Callers must launch a
+    # 3D grid (num_reqs, total_states, TEMPORAL_TILES). Default 1 preserves
+    # the existing 2D-grid contract.
+    TEMPORAL_TILES: tl.constexpr = 1,
+    # Compacted batch indices of the requests that need a copy (`-1`
+    # terminated); only read when HAS_WORK_LIST.
+    work_list_ptr=None,
+    HAS_WORK_LIST: tl.constexpr = False,
+):
+    """Launch wrapper of `_postprocess_mamba_request`.
+
+    Default: one program per grid row, as before. With HAS_WORK_LIST, grid
+    axis 0 is a small number of lanes; each lane strides over `work_list_ptr`
+    and stops at the first `-1`, so requests that need no copy cost no
+    programs (see `_compact_*_work_kernel`). `num_reqs` then bounds the list.
+    """
+    state_idx = tl.program_id(1)
+    tile_idx = tl.program_id(2)
+    if not HAS_WORK_LIST:
+        _postprocess_mamba_request(
+            tl.program_id(0),
+            state_idx,
+            tile_idx,
+            num_accepted_tokens_ptr,
+            mamba_state_idx_ptr,
+            num_scheduled_tokens_ptr,
+            num_computed_tokens_ptr,
+            num_draft_tokens_ptr,
+            block_table_ptrs_ptr,
+            block_table_stride_req,
+            state_base_addrs_ptr,
+            state_block_strides_ptr,
+            state_elem_sizes_ptr,
+            state_inner_sizes_ptr,
+            state_conv_widths_ptr,
+            state_group_indices_ptr,
+            state_dim_row_count_ptr,
+            state_dim_row_stride_ptr,
+            num_accepted_tokens_out_ptr,
+            idx_mapping_ptr,
+            num_reqs,
+            block_size,
+            COPY_BLOCK_SIZE,
+            CONV_STATE_DIM_FIRST,
+            HAS_IDX_MAPPING,
+            PRECOMPUTED_NEW_COMPUTED,
+            SKIP_TEMPORAL_STATE_COPY,
+            TEMPORAL_TILES,
+        )
+    else:
+        num_lanes = tl.num_programs(0)
+        i = tl.program_id(0)
+        while i < num_reqs:
+            batch_idx = tl.load(work_list_ptr + i)
+            if batch_idx >= 0:
+                _postprocess_mamba_request(
+                    batch_idx,
+                    state_idx,
+                    tile_idx,
+                    num_accepted_tokens_ptr,
+                    mamba_state_idx_ptr,
+                    num_scheduled_tokens_ptr,
+                    num_computed_tokens_ptr,
+                    num_draft_tokens_ptr,
+                    block_table_ptrs_ptr,
+                    block_table_stride_req,
+                    state_base_addrs_ptr,
+                    state_block_strides_ptr,
+                    state_elem_sizes_ptr,
+                    state_inner_sizes_ptr,
+                    state_conv_widths_ptr,
+                    state_group_indices_ptr,
+                    state_dim_row_count_ptr,
+                    state_dim_row_stride_ptr,
+                    num_accepted_tokens_out_ptr,
+                    idx_mapping_ptr,
+                    num_reqs,
+                    block_size,
+                    COPY_BLOCK_SIZE,
+                    CONV_STATE_DIM_FIRST,
+                    HAS_IDX_MAPPING,
+                    PRECOMPUTED_NEW_COMPUTED,
+                    SKIP_TEMPORAL_STATE_COPY,
+                    TEMPORAL_TILES,
+                )
+                i += num_lanes
+            else:
+                i = num_reqs
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
 def preprocess_mamba_align_fused_kernel(
     idx_mapping_ptr,
     state_idx_ptr,
@@ -566,8 +710,11 @@ def preprocess_mamba_align_fused_kernel(
     tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
-def precopy_mamba_align_fused_kernel(
+@triton.jit
+def _precopy_mamba_request(
+    batch_idx,
+    state_idx,
+    tile_idx,
     # Per-request-slot inputs (indexed by req_idx via idx_mapping), produced by
     # the V2 fused align preprocess kernel for the current step:
     mamba_state_idx_ptr,  # post-advance dst block column
@@ -607,9 +754,6 @@ def precopy_mamba_align_fused_kernel(
     a batch-to-state idx_mapping; HAS_IDX_MAPPING=False is for arrays already
     staged in batch order.
     """
-    batch_idx = tl.program_id(0)
-    state_idx = tl.program_id(1)
-    tile_idx = tl.program_id(2)
     if batch_idx >= num_reqs:
         return
     if HAS_IDX_MAPPING:
@@ -651,6 +795,183 @@ def precopy_mamba_align_fused_kernel(
         COPY_BLOCK_SIZE,
         CONV_STATE_DIM_FIRST,
         TEMPORAL_TILES,
+    )
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
+def precopy_mamba_align_fused_kernel(
+    # Per-request-slot inputs (indexed by req_idx via idx_mapping), produced by
+    # the V2 fused align preprocess kernel for the current step:
+    mamba_state_idx_ptr,  # post-advance dst block column
+    src_col_ptr,  # pre-advance src block column (-1 = fresh)
+    token_bias_ptr,  # accepted-token bias = num_accepted - 1 (pre-reset)
+    # Same flattened state-layout metadata as postprocess_mamba_fused_kernel
+    block_table_ptrs_ptr,
+    block_table_stride_req: tl.int64,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
+    state_elem_sizes_ptr,
+    state_inner_sizes_ptr,
+    state_conv_widths_ptr,
+    state_group_indices_ptr,
+    state_dim_row_count_ptr,
+    state_dim_row_stride_ptr,
+    idx_mapping_ptr,  # [num_reqs] batch_idx -> req_state_idx (-1 to skip)
+    num_reqs,
+    COPY_BLOCK_SIZE: tl.constexpr,
+    CONV_STATE_DIM_FIRST: tl.constexpr,
+    HAS_IDX_MAPPING: tl.constexpr = True,
+    ZERO_TEMPORAL_TOKEN_BIAS: tl.constexpr = False,
+    # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
+    # the 2D-grid contract; > 1 requires a 3D grid.
+    TEMPORAL_TILES: tl.constexpr = 1,
+    # Compacted batch indices of the requests that need a copy (`-1`
+    # terminated); only read when HAS_WORK_LIST.
+    work_list_ptr=None,
+    HAS_WORK_LIST: tl.constexpr = False,
+):
+    """Launch wrapper of `_precopy_mamba_request`.
+
+    Default: one program per grid row, as before. With HAS_WORK_LIST, grid
+    axis 0 is a small number of lanes; each lane strides over `work_list_ptr`
+    and stops at the first `-1`, so requests that need no copy cost no
+    programs (see `_compact_*_work_kernel`). `num_reqs` then bounds the list.
+    """
+    state_idx = tl.program_id(1)
+    tile_idx = tl.program_id(2)
+    if not HAS_WORK_LIST:
+        _precopy_mamba_request(
+            tl.program_id(0),
+            state_idx,
+            tile_idx,
+            mamba_state_idx_ptr,
+            src_col_ptr,
+            token_bias_ptr,
+            block_table_ptrs_ptr,
+            block_table_stride_req,
+            state_base_addrs_ptr,
+            state_block_strides_ptr,
+            state_elem_sizes_ptr,
+            state_inner_sizes_ptr,
+            state_conv_widths_ptr,
+            state_group_indices_ptr,
+            state_dim_row_count_ptr,
+            state_dim_row_stride_ptr,
+            idx_mapping_ptr,
+            num_reqs,
+            COPY_BLOCK_SIZE,
+            CONV_STATE_DIM_FIRST,
+            HAS_IDX_MAPPING,
+            ZERO_TEMPORAL_TOKEN_BIAS,
+            TEMPORAL_TILES,
+        )
+    else:
+        num_lanes = tl.num_programs(0)
+        i = tl.program_id(0)
+        while i < num_reqs:
+            batch_idx = tl.load(work_list_ptr + i)
+            if batch_idx >= 0:
+                _precopy_mamba_request(
+                    batch_idx,
+                    state_idx,
+                    tile_idx,
+                    mamba_state_idx_ptr,
+                    src_col_ptr,
+                    token_bias_ptr,
+                    block_table_ptrs_ptr,
+                    block_table_stride_req,
+                    state_base_addrs_ptr,
+                    state_block_strides_ptr,
+                    state_elem_sizes_ptr,
+                    state_inner_sizes_ptr,
+                    state_conv_widths_ptr,
+                    state_group_indices_ptr,
+                    state_dim_row_count_ptr,
+                    state_dim_row_stride_ptr,
+                    idx_mapping_ptr,
+                    num_reqs,
+                    COPY_BLOCK_SIZE,
+                    CONV_STATE_DIM_FIRST,
+                    HAS_IDX_MAPPING,
+                    ZERO_TEMPORAL_TOKEN_BIAS,
+                    TEMPORAL_TILES,
+                )
+                i += num_lanes
+            else:
+                i = num_reqs
+
+
+@triton.jit
+def _store_work_list(
+    work_list_ptr,
+    active,
+    MAX_NUM_REQS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Write the batch indices where `active` holds to the front of
+    `work_list_ptr`, in order, and `-1` after them (up to MAX_NUM_REQS)."""
+    offsets = tl.arange(0, BLOCK_SIZE)
+    in_capacity = offsets < MAX_NUM_REQS
+    active_i32 = active.to(tl.int32)
+    num_active = tl.sum(active_i32, axis=0)
+    out = tl.cumsum(active_i32, axis=0) - 1
+    tl.store(work_list_ptr + out, offsets, mask=in_capacity & active)
+    tl.store(work_list_ptr + offsets, -1, mask=in_capacity & (offsets >= num_active))
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
+def compact_postprocess_work_kernel(
+    num_accepted_tokens_ptr,
+    mamba_state_idx_ptr,
+    num_computed_tokens_ptr,
+    idx_mapping_ptr,
+    work_list_ptr,
+    num_reqs,
+    block_size: tl.constexpr,
+    MAX_NUM_REQS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """List the batch rows `postprocess_mamba_fused_kernel` has work for
+    (V2 form: PRECOMPUTED_NEW_COMPUTED, HAS_IDX_MAPPING): those whose step
+    reached a block boundary."""
+    batch_idx = tl.arange(0, BLOCK_SIZE)
+    valid = batch_idx < num_reqs
+    req_idx = tl.load(idx_mapping_ptr + batch_idx, mask=valid, other=-1)
+    valid = valid & (req_idx >= 0)
+    num_accepted = tl.load(num_accepted_tokens_ptr + req_idx, mask=valid, other=1)
+    new_num_computed = tl.load(num_computed_tokens_ptr + req_idx, mask=valid, other=0)
+    needs_copy, _, _ = mamba_state_copy_boundary(
+        new_num_computed - num_accepted + 1, new_num_computed, block_size
+    )
+    _store_work_list(work_list_ptr, valid & needs_copy, MAX_NUM_REQS, BLOCK_SIZE)
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
+def compact_precopy_work_kernel(
+    mamba_state_idx_ptr,
+    src_col_ptr,
+    idx_mapping_ptr,
+    work_list_ptr,
+    num_reqs,
+    HAS_IDX_MAPPING: tl.constexpr,
+    MAX_NUM_REQS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """List the batch rows `precopy_mamba_align_fused_kernel` has work for:
+    those that moved on from an existing block column."""
+    batch_idx = tl.arange(0, BLOCK_SIZE)
+    valid = batch_idx < num_reqs
+    req_idx = batch_idx
+    if HAS_IDX_MAPPING:
+        req_idx = tl.load(idx_mapping_ptr + batch_idx, mask=valid, other=-1)
+        valid = valid & (req_idx >= 0)
+    src_col = tl.load(src_col_ptr + req_idx, mask=valid, other=-1)
+    dst_col = tl.load(mamba_state_idx_ptr + req_idx, mask=valid, other=-1)
+    _store_work_list(
+        work_list_ptr,
+        valid & (src_col >= 0) & (src_col != dst_col),
+        MAX_NUM_REQS,
+        BLOCK_SIZE,
     )
 
 
@@ -801,6 +1122,13 @@ class MambaSpecDecodeGPUContext:
     # shape: [num_groups, max_num_reqs, 1 + num_speculative_blocks].
     aligned_state_indices: torch.Tensor | None = None
 
+    # [max_num_reqs] int32 work list of the batch rows that copy state this
+    # step (`-1` terminated), shared by the pre-copy and the postprocess. When
+    # set, the copy launches use a few request lanes that stride over it
+    # instead of a program per request and state, most of which find nothing
+    # to copy. None keeps the dense per-request grid.
+    copy_work_list: torch.Tensor | None = None
+
     # Flag to track if metadata has been populated
     is_initialized: bool = False
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
@@ -869,6 +1197,9 @@ class MambaSpecDecodeGPUContext:
             num_groups=len(mamba_group_ids),
             num_accepted_tokens_snapshot=torch.zeros(
                 max_num_reqs, dtype=torch.int32, device=device
+            ),
+            copy_work_list=torch.full(
+                (max_num_reqs,), -1, dtype=torch.int32, device=device
             ),
             block_table_ptrs=torch.zeros(
                 len(mamba_group_ids), dtype=torch.int64, device=device
@@ -1182,7 +1513,22 @@ class MambaSpecDecodeGPUContext:
         if num_reqs == 0 or not self.is_initialized:
             return
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        work_list = self.copy_work_list
+        if work_list is None:
+            grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        else:
+            max_num_reqs = work_list.numel()
+            compact_precopy_work_kernel[(1,)](
+                state_idx_gpu,
+                src_col_gpu,
+                idx_mapping,
+                work_list,
+                num_reqs,
+                HAS_IDX_MAPPING=idx_mapping is not None,
+                MAX_NUM_REQS=max_num_reqs,
+                BLOCK_SIZE=triton.next_power_of_2(max_num_reqs),
+            )
+            grid = (min(num_reqs, _COPY_REQ_LANES), total_states, _TEMPORAL_TILES)
         precopy_mamba_align_fused_kernel[grid](
             state_idx_gpu,
             src_col_gpu,
@@ -1204,6 +1550,8 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
+            work_list_ptr=work_list,
+            HAS_WORK_LIST=work_list is not None,
         )
 
     def run_fused_postprocess_align(
@@ -1233,7 +1581,23 @@ class MambaSpecDecodeGPUContext:
         accepted_snapshot.copy_(num_accepted_tokens_gpu)
 
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        work_list = self.copy_work_list
+        if work_list is None:
+            grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        else:
+            max_num_reqs = work_list.numel()
+            compact_postprocess_work_kernel[(1,)](
+                accepted_snapshot,
+                state_idx_gpu,
+                new_num_computed_tokens_gpu,
+                idx_mapping,
+                work_list,
+                num_reqs,
+                block_size=self.block_size,
+                MAX_NUM_REQS=max_num_reqs,
+                BLOCK_SIZE=triton.next_power_of_2(max_num_reqs),
+            )
+            grid = (min(num_reqs, _COPY_REQ_LANES), total_states, _TEMPORAL_TILES)
         postprocess_mamba_fused_kernel[grid](
             accepted_snapshot,
             state_idx_gpu,
@@ -1260,4 +1624,6 @@ class MambaSpecDecodeGPUContext:
             PRECOMPUTED_NEW_COMPUTED=True,
             SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
+            work_list_ptr=work_list,
+            HAS_WORK_LIST=work_list is not None,
         )

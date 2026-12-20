@@ -3,7 +3,7 @@
 """CUDA C++ ReplaySSM verify kernel for fp32 states on sm_100.
 
 Same contract as the fp32 Triton kernel in `gdn_replayssm.py`, for the
-Qwen GDN shapes it was built for (H=16, HV=32, K=V=128, R=21, T<=4, B<=16).
+Qwen GDN shapes it was built for (H=16, HV=32, K=V=128, ring length R >= B + T, T<=4, B<=16).
 Each (request, v-head) CTA streams its h0 tile through a per-warp cp.async
 ring into tf32 split-precision mma (fp32-class error). The extension is built
 on first use; set REPLAYSSM_VERIFY_IMPL=triton to keep the Triton kernel.
@@ -42,10 +42,11 @@ def _build():
         lib = ctypes.CDLL(os.path.join(build_dir, _NAME + ".so"))
         vp, ll = ctypes.c_void_p, ctypes.c_longlong
         lib.verify_launch.argtypes = (
-            [vp] * 14 + [ll] * 10 + [ctypes.c_float] + [ctypes.c_int] * 3 + [vp]
+            [vp] * 14 + [ll] * 10 + [ctypes.c_float] + [ctypes.c_int] * 4 + [vp]
         )
         lib.verify_launch.restype = ctypes.c_int
         _lib = lib
+        logger.info("ReplaySSM verify runs the CUDA sm_100 kernel")
     except Exception as err:
         _disabled = True
         logger.warning(
@@ -61,12 +62,20 @@ def supported(state, d_cache, k_cache, g_cache, mixed_qkv, a, b, out, T, B):
         state.dtype == d_cache.dtype == k_cache.dtype == torch.float32
         and mixed_qkv.dtype == a.dtype == b.dtype == out.dtype == torch.bfloat16
         and tuple(state.shape[1:]) == (32, 128, 128)
-        and tuple(k_cache.shape[1:3]) == (16, 21)
+        and k_cache.shape[1] == 16
+        and k_cache.shape[2] >= B + T
         and T <= 4
         and B <= 16
     )
     if ok and _lib is None:
         _build()
+    if not ok:
+        logger.info_once(
+            "ReplaySSM CUDA verify kernel skipped: state %s %s, k ring %s, "
+            "qkv/a/b/out %s/%s/%s/%s, T=%d, B=%d",
+            state.dtype, tuple(state.shape), tuple(k_cache.shape), mixed_qkv.dtype,
+            a.dtype, b.dtype, out.dtype, T, B,
+        )
     return ok and _lib is not None
 
 
@@ -90,7 +99,7 @@ def gdn_replayssm_verify_cuda(
         out.data_ptr(), slot_indices.stride(0), ring_start.stride(0),
         num_committed.stride(0), mixed_qkv.stride(0), a.stride(0), b.stride(0),
         state.stride(0), d_cache.stride(0), k_cache.stride(0), g_cache.stride(0),
-        scale, window, cu_seqlens.numel() - 1, param_bf16,
+        scale, window, cu_seqlens.numel() - 1, param_bf16, k_cache.shape[2],
         torch.cuda.current_stream().cuda_stream,
     )
     assert err == 0, f"ReplaySSM CUDA verify launch failed: {err}"

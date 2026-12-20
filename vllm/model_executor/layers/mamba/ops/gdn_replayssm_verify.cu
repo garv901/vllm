@@ -12,9 +12,10 @@
 #define STAGES 2
 #endif
 typedef uint32_t u32;
-constexpr int H = 16, HV = 32, K = 128, V = 128, R = 21;
+constexpr int H = 16, HV = 32, K = 128, V = 128;  // ring length R is runtime (p.R): B + 1 + num_spec
 constexpr int XS = 132, DS = 136;  // padded smem strides (words)
-__device__ __forceinline__ int rmod(int x) { return x >= R ? (x >= 2 * R ? x - 2 * R : x - R) : x; }  // x < 3R
+__device__ __forceinline__ int rmod_r(int x, int R) { return x >= R ? (x >= 2 * R ? x - 2 * R : x - R) : x; }  // x < 3R
+#define rmod(x) rmod_r((x), R)
 
 __device__ __forceinline__ float ldparam(const void* p, int i, int bf16) {
   return bf16 ? __bfloat162float(((const __nv_bfloat16*)p)[i]) : ((const float*)p)[i];
@@ -25,7 +26,7 @@ struct P {
   const int* ring_start; const int* ncom; const int* slots; const int* cu;
   __nv_bfloat16* out;
   long long s_slot, s_rs, s_nc, s_qkv, s_a, s_b, s_state, s_d, s_k, s_g;
-  float scale; int window;
+  float scale; int window; int R;
 };
 
 __device__ __forceinline__ u32 cvt_tf32(float x) { u32 r; asm("cvt.rna.tf32.f32 %0,%1;" : "=r"(r) : "f"(x)); return r; }
@@ -173,7 +174,7 @@ template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.as
 constexpr int SLOTF = 16 * 32;  // floats per ring slot: 16 rows x 32 cols, rows XOR-swizzled in float4 units
 constexpr int YW = 36;          // per-warp Y tile row stride (bank-conflict-free)
 
-__global__ void __launch_bounds__(128, MINB) verify_kernel(const P p) {
+__global__ void __launch_bounds__(128, MINB) gdn_replayssm_verify_sm100_kernel(const P p) {
   extern __shared__ __align__(16) float ring_all[];
   __shared__ __align__(16) float Xs[8][XS];
   __shared__ __align__(16) float Ks[16][XS];
@@ -225,6 +226,7 @@ __global__ void __launch_bounds__(128, MINB) verify_kernel(const P p) {
 
   const int start = p.ring_start[(long long)slot * p.s_rs];
   const int committed = p.ncom[(long long)slot * p.s_nc];
+  const int R = p.R;
   const bool flush = committed + ntok > p.window;
   const long long gb = (long long)slot * p.s_g + (long long)hv * R;
   const long long db = (long long)slot * p.s_d + (long long)hv * R * V;
@@ -421,19 +423,19 @@ extern "C" int verify_launch(const void* qkv, const void* a, const void* b, cons
                              void* k, void* g, const void* ring_start, const void* ncom, const void* slots, const void* cu, void* out,
                              long long s_slot, long long s_rs, long long s_nc, long long s_qkv, long long s_a, long long s_b,
                              long long s_state, long long s_d, long long s_k, long long s_g, float scale, int window, int N,
-                             int param_bf16, void* stream) {
+                             int param_bf16, int R, void* stream) {
   P p{(const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b, A_log, dt_bias, param_bf16,
       (float*)state, (float*)d, (float*)k, (float*)g, (const int*)ring_start, (const int*)ncom, (const int*)slots, (const int*)cu,
-      (__nv_bfloat16*)out, s_slot, s_rs, s_nc, s_qkv, s_a, s_b, s_state, s_d, s_k, s_g, scale, window};
+      (__nv_bfloat16*)out, s_slot, s_rs, s_nc, s_qkv, s_a, s_b, s_state, s_d, s_k, s_g, scale, window, R};
   constexpr int DYN = 4 * STAGES * SLOTF * 4;
-  if (DYN > 48 * 1024) cudaFuncSetAttribute(verify_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYN);
-  verify_kernel<<<N * HV, 128, DYN, (cudaStream_t)stream>>>(p);
+  if (DYN > 48 * 1024) cudaFuncSetAttribute(gdn_replayssm_verify_sm100_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYN);
+  gdn_replayssm_verify_sm100_kernel<<<N * HV, 128, DYN, (cudaStream_t)stream>>>(p);
   return (int)cudaGetLastError();
 }
 extern "C" int verify_occupancy() {
   int nb = 0;
   constexpr int DYN = 4 * STAGES * SLOTF * 4;
-  if (DYN > 48 * 1024) cudaFuncSetAttribute(verify_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYN);
-  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, verify_kernel, 128, DYN);
+  if (DYN > 48 * 1024) cudaFuncSetAttribute(gdn_replayssm_verify_sm100_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYN);
+  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, gdn_replayssm_verify_sm100_kernel, 128, DYN);
   return nb;
 }

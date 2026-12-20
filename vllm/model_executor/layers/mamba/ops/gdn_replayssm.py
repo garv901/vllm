@@ -320,6 +320,36 @@ def _gdn_replayssm_verify_kernel(
 
 
 @triton.jit
+def _split_k8(x):
+    """[N, 8] -> the eight [N] columns (register picks)."""
+    N: tl.constexpr = x.shape[0]
+    a, b = tl.split(tl.reshape(x, (N, 4, 2)))
+    aa, ab = tl.split(tl.reshape(a, (N, 2, 2)))
+    ba, bb = tl.split(tl.reshape(b, (N, 2, 2)))
+    c0, c4 = tl.split(aa)
+    c2, c6 = tl.split(ab)
+    c1, c5 = tl.split(ba)
+    c3, c7 = tl.split(bb)
+    return c0, c1, c2, c3, c4, c5, c6, c7
+
+
+@triton.jit
+def _fma_k8(acc, x, h):
+    """acc [M, N] += x [M, 8] h^T (h [N, 8]) as one FMA chain over k."""
+    x0, x1, x2, x3, x4, x5, x6, x7 = _split_k8(x)
+    h0, h1, h2, h3, h4, h5, h6, h7 = _split_k8(h)
+    acc += x0[:, None] * h0[None, :]
+    acc += x1[:, None] * h1[None, :]
+    acc += x2[:, None] * h2[None, :]
+    acc += x3[:, None] * h3[None, :]
+    acc += x4[:, None] * h4[None, :]
+    acc += x5[:, None] * h5[None, :]
+    acc += x6[:, None] * h6[None, :]
+    acc += x7[:, None] * h7[None, :]
+    return acc
+
+
+@triton.jit
 def _split_rows(x, BT: tl.constexpr):
     """[2*BT, N] -> (rows [0, BT), rows [BT, 2*BT))."""
     N: tl.constexpr = x.shape[1]
@@ -468,15 +498,16 @@ def _gdn_replayssm_verify_fp32_kernel(
             )
 
     # X h0^T over the [K, BV] tile of h0 (the cache stores [HV, V, K]).
-    p_h0 = state + slot * stride_state_slot + i_hv * V * K + o_v[None, :] * K
+    p_h0 = state + slot * stride_state_slot + i_hv * V * K + o_v[:, None] * K
     o_kc = tl.arange(0, BK)
     acc_h = tl.zeros([2 * BT, BV], dtype=tl.float32)
     for i_k in tl.range(K // BK, num_stages=NUM_STAGES):
         o_c = i_k * BK + o_kc
+        # Unnormalized X (rows scaled after the loop); one FMA chain per K.
         b_xc = tl.load(p_x + o_c[None, :], mask=mask_x[:, None], other=0)
-        b_xc = b_xc.to(tl.float32) * x_norm[:, None]
-        b_ht = tl.load(p_h0 + o_c[:, None]).to(tl.float32)
-        acc_h += tl.sum(b_xc[:, :, None] * b_ht[None, :, :], axis=1)
+        b_h = tl.load(p_h0 + o_c[None, :]).to(tl.float32)  # [BV, BK]
+        acc_h = _fma_k8(acc_h, b_xc.to(tl.float32), b_h)
+    acc_h *= x_norm[:, None]
 
     # X through the live state:
     # x S = exp(G_x) x h0 + sum_j exp(G_x - G_j) (x . k_j) d_j,
@@ -560,10 +591,11 @@ def _gdn_replayssm_verify_fp32_kernel(
         ).to(tl.float32)
         b_Dc *= tl.where(is_hist, tl.exp(g_start - b_Gh), 0.0)[:, None]
         h0_decay = tl.exp(g_start)
+        p_h0t = state + slot * stride_state_slot + i_hv * V * K + o_v[None, :] * K
         o_kf = tl.arange(0, BKF)
         for i_k in range(K // BKF):
             o_c = i_k * BKF + o_kf
-            b_ht = tl.load(p_h0 + o_c[:, None]).to(tl.float32) * h0_decay
+            b_ht = tl.load(p_h0t + o_c[:, None]).to(tl.float32) * h0_decay
             for j in tl.static_range(BH):
                 # Row j of b_Dc is a register pick: the -0.0 fill folds away.
                 dc_j = tl.sum(tl.where(o_hist[:, None] == j, b_Dc, -0.0), axis=0)
@@ -573,7 +605,7 @@ def _gdn_replayssm_verify_fp32_kernel(
                     other=0,
                 ).to(tl.float32)
                 b_ht += k_j[:, None] * dc_j[None, :]
-            tl.store(p_h0 + o_c[:, None], b_ht.to(p_h0.dtype.element_ty))
+            tl.store(p_h0t + o_c[:, None], b_ht.to(state.dtype.element_ty))
 
 
 def gdn_replayssm_verify_variant(

@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="needs CUDA/Triton"
 )
 
-LAYERS, SLOTS, H, HV, K, V, R = 3, 64, 2, 4, 64, 64, 8
+LAYERS, SLOTS, H, HV, K, V, R = 3, 128, 2, 4, 64, 64, 8
 PAD = 0
 
 
@@ -72,6 +72,8 @@ def test_lanes_match_row_per_request(num_reqs, active_frac):
     active_mask = torch.rand(num_reqs, device=dev) < active_frac
     if active_frac == 1.0:
         active_mask[:] = True
+    elif active_frac > 0:
+        active_mask[0] = True
     # An active request can still lack a slot in one layer.
     if num_reqs > 1:
         src[1, 1] = PAD

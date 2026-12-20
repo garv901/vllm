@@ -32,6 +32,7 @@ the trackers after rejection sampling with the same predicate.
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops import gdn_replayssm_verify_cuda
 from vllm.model_executor.layers.mamba.ops.replayssm_config import get_replayssm_config
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (
     _tl_dtype,
@@ -739,6 +740,15 @@ def gdn_replayssm_verify(
     )
 
     variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
+    if variant[0] == "fp32" and gdn_replayssm_verify_cuda.supported(
+        state, d_cache, k_cache, g_cache, mixed_qkv, a, b, out, T, logical_window
+    ):
+        gdn_replayssm_verify_cuda.gdn_replayssm_verify_cuda(
+            mixed_qkv, a, b, A_log, dt_bias, state, d_cache, k_cache, g_cache,
+            ring_start, num_committed, slot_indices, cu_seqlens, out, scale,
+            logical_window,
+        )
+        return
     if variant[0] == "fp32":
         _, block_v, block_k, block_k_fold, num_stages = variant
         _gdn_replayssm_verify_fp32_kernel[(head_tiles * (V // block_v),)](

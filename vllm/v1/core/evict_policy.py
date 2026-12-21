@@ -53,6 +53,7 @@ class EvictPolicy:
         timeout_s: float = 300.0,
         stride_blocks: int = 3,
         min_blocks: float = 26.0,
+        strict: bool = False,
         log_path: str | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -78,6 +79,7 @@ class EvictPolicy:
         self.next_ctx = 1
         self.ema_blocks: float | None = None
         self.min_blocks = min_blocks
+        self.strict = strict
         self.lcm_block_tokens = lcm_block_tokens
         self._log = open(log_path, "a", buffering=1) if log_path else None
         self._last_summary = clock()
@@ -110,14 +112,19 @@ class EvictPolicy:
         return min(len(hashes), num_prompt // self.hash_block_size)
 
     def _match(self, hashes: Sequence[object], num_prompt: int) -> int | None:
-        # A returning session re-sends its previous prompt, so the deepest
-        # fingerprint it matches must be that context's deepest (tip). A
-        # different session sharing only a prefix matches shallower ones.
+        # Deepest non-shared fingerprint wins. Relaxed by default: a returning
+        # request need not reproduce the tip (the chat template re-renders the
+        # previous turn's tail; measured: only 48% of consecutive requests of
+        # a conversation matched with the strict "must hit the tip" rule).
+        # strict=True (VLLM_EVICT_STRICT=1) requires the tip, which avoids
+        # aliasing a new session onto one it shares a prefix with.
         for i in reversed(self.positions(self._n(hashes, num_prompt))):
             h = hashes[i]
             c = self.fp.get(h)
             if c is not None and c != SHARED:
-                return c if self.ctx_deepest.get(c) == h else None
+                if self.strict and self.ctx_deepest.get(c) != h:
+                    return None
+                return c
         return None
 
     def _register(self, ctx: int, hashes: Sequence[object], num_prompt: int) -> None:
@@ -272,5 +279,6 @@ class EvictPolicy:
             timeout_s=float(os.environ.get("VLLM_EVICT_TIMEOUT_S", "300")),
             stride_blocks=int(os.environ.get("VLLM_EVICT_STRIDE_BLOCKS", "3")),
             min_blocks=float(os.environ.get("VLLM_EVICT_MIN_BLOCKS", "26")),
+            strict=os.environ.get("VLLM_EVICT_STRICT", "0") == "1",
             log_path=os.environ.get("VLLM_EVICT_LOG") or None,
         )

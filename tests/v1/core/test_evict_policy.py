@@ -70,8 +70,23 @@ def test_budget_fcfs_and_return_match():
     assert len(p.members) == 2
 
 
-def test_shared_prefix_not_used_as_identity():
+def test_returning_request_without_tip_still_matches():
     p = mk_policy(budget=10)
+    ha = fake_hashes("a", 12)
+    cl(p, "a1", ha)
+    fin(p, "a1", ha, 12)
+    # next turn re-renders the tail: same first 9 hashes, different last 6
+    ha2 = ha[:9] + fake_hashes("a-rerender", 9)
+    assert cl(p, "a2", ha2)
+    assert p._match(ha2, 4 * len(ha2)) == 1
+    strict = mk_policy(budget=10, strict=True)
+    cl(strict, "a1", ha)
+    fin(strict, "a1", ha, 12)
+    assert strict._match(ha2, 4 * len(ha2)) is None
+
+
+def test_shared_prefix_not_used_as_identity():
+    p = mk_policy(budget=10, strict=True)
     shared = fake_hashes("sys", 9)
     h1, h2 = shared + fake_hashes("x", 6), shared + fake_hashes("y", 6)
     cl(p, "r1", h1)

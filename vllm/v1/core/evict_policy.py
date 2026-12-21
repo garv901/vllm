@@ -74,6 +74,8 @@ class EvictPolicy:
         self.req_hit: dict[str, int] = {}
         self.next_ctx = 1
         self.ema_blocks: float | None = None
+        self.est_blocks: float | None = None
+        self.lcm_block_tokens = lcm_block_tokens
         self._log = open(log_path, "a", buffering=1) if log_path else None
         self._last_summary = clock()
         self.c = {
@@ -143,9 +145,9 @@ class EvictPolicy:
     def current_budget(self) -> int:
         if self.budget > 0:
             return self.budget
-        if not self.ema_blocks:
-            return 1 << 30
-        return max(1, int(self.frac * self.num_pool_blocks / self.ema_blocks))
+        # before any request finished, estimate blocks/context from the prompt
+        per_ctx = self.ema_blocks or self.est_blocks or 30.0
+        return max(1, int(self.frac * self.num_pool_blocks / per_ctx))
 
     def _expire(self, now: float) -> None:
         dead = [c for c, t in self.members.items() if now - t > self.timeout_s]
@@ -168,6 +170,8 @@ class EvictPolicy:
             return True
         now = self.clock()
         self._expire(now)
+        if self.ema_blocks is None:
+            self.est_blocks = num_prompt / self.lcm_block_tokens + 4
         ctx = self._match(hashes, num_prompt)
         if ctx is None:
             ctx = self.next_ctx
@@ -245,7 +249,7 @@ class EvictPolicy:
     def summary(self) -> dict:
         d = dict(self.c)
         d["members"] = len(self.members)
-        d["budget"] = self.current_budget() if self.current_budget() < (1 << 30) else -1
+        d["budget"] = self.current_budget()
         d["ema_blocks"] = self.ema_blocks
         d["ctxs"] = len(self.last_seen)
         return d

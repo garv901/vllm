@@ -101,7 +101,7 @@ def test_timeout_replaces_member():
 
 
 def test_auto_budget_from_pool():
-    p = mk_policy(budget=0, frac=0.5)
+    p = mk_policy(budget=0, frac=0.5, min_blocks=1)
     cl(p, "a", fake_hashes("a", 12))
     fin(p, "a", fake_hashes("a", 12), 10)
     assert p.current_budget() == 5  # 0.5 * 100 / 10

@@ -19,6 +19,8 @@ Modes (env ``VLLM_EVICT_POLICY``, off by default):
 Other env: VLLM_EVICT_PROTECT_B (int, 0 = auto from pool size),
 VLLM_EVICT_PROTECT_FRAC (auto budget = frac * pool blocks / mean blocks per
 context), VLLM_EVICT_STRIDE_BLOCKS (fingerprint spacing, in lcm blocks),
+VLLM_EVICT_MIN_BLOCKS (floor on the blocks-per-context estimate used for the
+auto budget, so short early requests cannot over-admit),
 VLLM_EVICT_LOG (jsonl path: one line per finished request plus periodic
 summaries).
 """
@@ -50,6 +52,7 @@ class EvictPolicy:
         frac: float = 0.6,
         timeout_s: float = 300.0,
         stride_blocks: int = 3,
+        min_blocks: float = 26.0,
         log_path: str | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -74,7 +77,7 @@ class EvictPolicy:
         self.req_hit: dict[str, int] = {}
         self.next_ctx = 1
         self.ema_blocks: float | None = None
-        self.est_blocks: float | None = None
+        self.min_blocks = min_blocks
         self.lcm_block_tokens = lcm_block_tokens
         self._log = open(log_path, "a", buffering=1) if log_path else None
         self._last_summary = clock()
@@ -146,7 +149,7 @@ class EvictPolicy:
         if self.budget > 0:
             return self.budget
         # before any request finished, estimate blocks/context from the prompt
-        per_ctx = self.ema_blocks or self.est_blocks or 30.0
+        per_ctx = max(self.ema_blocks or 0.0, self.min_blocks)
         return max(1, int(self.frac * self.num_pool_blocks / per_ctx))
 
     def _expire(self, now: float) -> None:
@@ -170,8 +173,6 @@ class EvictPolicy:
             return True
         now = self.clock()
         self._expire(now)
-        if self.ema_blocks is None:
-            self.est_blocks = num_prompt / self.lcm_block_tokens + 4
         ctx = self._match(hashes, num_prompt)
         if ctx is None:
             ctx = self.next_ctx
@@ -270,5 +271,6 @@ class EvictPolicy:
             frac=float(os.environ.get("VLLM_EVICT_PROTECT_FRAC", "0.6")),
             timeout_s=float(os.environ.get("VLLM_EVICT_TIMEOUT_S", "300")),
             stride_blocks=int(os.environ.get("VLLM_EVICT_STRIDE_BLOCKS", "3")),
+            min_blocks=float(os.environ.get("VLLM_EVICT_MIN_BLOCKS", "26")),
             log_path=os.environ.get("VLLM_EVICT_LOG") or None,
         )

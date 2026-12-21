@@ -3093,9 +3093,16 @@ class MambaManager(SingleTypeKVCacheManager):
     def new_step_starts(self) -> None:
         super().new_step_starts()
         if self._pending_prefill_checkpoints:
-            self.block_pool.free_blocks(
-                [blk for _, blk in self._pending_prefill_checkpoints.values()]
-            )
+            pool = self.block_pool
+            if pool.evict_policy is None:
+                pool.free_blocks(
+                    [blk for _, blk in self._pending_prefill_checkpoints.values()]
+                )
+            else:
+                for rid, (_, blk) in self._pending_prefill_checkpoints.items():
+                    pool.evict_req_id = rid
+                    pool.free_blocks([blk])
+                pool.evict_req_id = None
             self._pending_prefill_checkpoints.clear()
 
     def _cache_partial_tail_block(

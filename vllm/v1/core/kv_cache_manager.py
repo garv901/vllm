@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -207,6 +208,19 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        self.evict_policy = None
+        if enable_caching:
+            from vllm.v1.core.evict_policy import EvictPolicy
+
+            self._evict_gids = list(range(len(kv_cache_config.kv_cache_groups)))
+            self.evict_policy = EvictPolicy.from_env(
+                num_pool_blocks=self.block_pool.num_gpu_blocks,
+                hash_block_size=hash_block_size,
+                lcm_block_tokens=math.lcm(
+                    *[g.block_size for g in kv_cache_config.kv_cache_groups]
+                ),
+            )
+            self.block_pool.evict_policy = self.evict_policy
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
         self.retained_hit_group_ids = tuple(
@@ -428,6 +442,10 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        if self.evict_policy is not None:
+            self.evict_policy.classify(
+                request.request_id, request.block_hashes, request.num_prompt_tokens
+            )
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens
@@ -452,6 +470,8 @@ class KVCacheManager:
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
 
+        if self.evict_policy is not None:
+            self.evict_policy.req_hit[request.request_id] = num_new_computed_tokens
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
 
@@ -807,7 +827,36 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
-        self.coordinator.free(request)
+        policy = self.evict_policy
+        if policy is None:
+            self.coordinator.free(request)
+            return
+        pool = self.block_pool
+        rid = request.request_id
+        n_blocks = sum(
+            1
+            for m in self.coordinator.single_type_managers
+            for b in m.req_to_blocks.get(rid, ())
+            if not b.is_null
+        )
+        prot, refresh = policy.finish(
+            rid,
+            request.block_hashes,
+            n_blocks,
+            request.num_prompt_tokens,
+            policy.req_hit.pop(rid, 0),
+            getattr(request.status, "name", str(request.status)),
+        )
+        # the policy tag for this free was decided above; make free_tag see it
+        policy.req_prot[rid] = (0, prot)
+        pool.evict_req_id = rid
+        try:
+            self.coordinator.free(request)
+        finally:
+            pool.evict_req_id = None
+            policy.req_prot.pop(rid, None)
+        if refresh:
+            policy.c["refreshed"] += pool.refresh_cached_hashes(refresh, self._evict_gids)
 
     def remove_skipped_blocks(
         self,
@@ -825,9 +874,13 @@ class KVCacheManager:
             num_prompt_tokens: Optional prompt length for R-SWA gap eviction.
 
         """
-        self.coordinator.remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
-        )
+        self.block_pool.evict_req_id = request_id
+        try:
+            self.coordinator.remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+        finally:
+            self.block_pool.evict_req_id = None
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping and return its blocks without

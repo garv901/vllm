@@ -177,6 +177,10 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Opt-in eviction policy (VLLM_EVICT_POLICY); see evict_policy.py.
+        self.evict_policy = None
+        self.evict_req_id: str | None = None  # request whose blocks are being freed
+        self._evict_tags = bytearray(num_gpu_blocks)
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -716,7 +720,10 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if self.evict_policy is not None and self.evict_policy.mode == "mru":
+            ret: list[KVCacheBlock] = self.free_block_queue.pop_mru_n(num_blocks)
+        else:
+            ret = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -733,6 +740,8 @@ class BlockPool:
                 for block in ret:
                     # Most blocks were never cached, so skip the call when possible.
                     if block.block_hash is not None:
+                        if self.evict_policy is not None:
+                            self._count_policy_eviction(block)
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
@@ -747,6 +756,26 @@ class BlockPool:
         if len(ret) > 1:
             ret.sort(key=_GET_BLOCK_ID)
         return ret
+
+    def _count_policy_eviction(self, block: KVCacheBlock) -> None:
+        c = self.evict_policy.c
+        tag = self._evict_tags[block.block_id]
+        c["evict_prot" if tag == 1 else "evict_cold" if tag == 2 else "evict_untagged"] += 1
+
+    def refresh_cached_hashes(self, hashes, group_ids) -> int:
+        """Move free cached blocks under these hashes to the LRU tail."""
+        moved: list[KVCacheBlock] = []
+        for h in hashes:
+            for gid in group_ids:
+                blk = self.cached_block_hash_to_block.get_one_block(
+                    make_block_hash_with_group_id(h, gid)
+                )
+                if blk is not None and blk.ref_cnt == 0 and blk.prev_free_block is not None:
+                    self.free_block_queue.remove(blk)
+                    moved.append(blk)
+                    self._evict_tags[blk.block_id] = 1
+        self.free_block_queue.append_n(moved)
+        return len(moved)
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
@@ -849,6 +878,15 @@ class BlockPool:
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
+        blocks_cold: list[KVCacheBlock] = []
+        policy = self.evict_policy
+        tag = 0
+        if policy is not None:
+            tag = (
+                policy.free_tag(self.evict_req_id)
+                if self.evict_req_id is not None
+                else 1
+            )
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
@@ -863,14 +901,22 @@ class BlockPool:
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
-                else:
+                elif policy is None:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
+                else:
+                    self._evict_tags[block.block_id] = tag
+                    if tag == 2 and policy.mode != "mru":
+                        blocks_cold.append(block)
+                    else:
+                        blocks_to_evict_last.append(block)
 
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
+        if blocks_cold:
+            self.free_block_queue.insert_before_cached(blocks_cold)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 

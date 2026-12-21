@@ -393,6 +393,22 @@ class FreeKVCacheBlockQueue:
             )
         return ret
 
+    def pop_mru_n(self, n: int) -> list[KVCacheBlock]:
+        """Pop n blocks: never-cached blocks from the front first, then the
+        most recently freed ones from the tail (MRU eviction)."""
+        assert self.num_free_blocks >= n
+        k = 0
+        cur = self.fake_free_list_head.next_free_block
+        while k < n and cur is not self.fake_free_list_tail and cur.block_hash is None:
+            k += 1
+            cur = cur.next_free_block
+        ret = self.popleft_n(k)
+        for _ in range(n - k):
+            blk = self.fake_free_list_tail.prev_free_block
+            self.remove(blk)
+            ret.append(blk)
+        return ret
+
     def remove(self, block: KVCacheBlock) -> None:
         """Remove a block in the free list and reduce num_free_blocks by 1.
 

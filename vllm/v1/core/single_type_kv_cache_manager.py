@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -43,6 +44,11 @@ if TYPE_CHECKING:
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
+
+# HOSTOPT: env-gated, semantics-preserving decode fast paths for the hot
+# allocate_slots / cache_blocks per-group calls. Read once at import; default
+# OFF leaves behaviour untouched.
+HOSTOPT_ALLOC_FAST: Final = os.environ.get("HOSTOPT_ALLOC_FAST", "0") == "1"
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -222,6 +228,7 @@ class SingleTypeKVCacheManager(ABC):
         self.block_size = kv_cache_group.block_size * self.dcp_world_size
         self.block_pool = block_pool
         self.enable_caching = enable_caching
+        self._prefix_cacheable = self.prefix_cacheable(self.manager_config)
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
         # Record newly allocated block ids only when worker-side zeroing will
@@ -746,6 +753,11 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
+    def cache_blocks_is_noop(self, request: Request, num_tokens: int) -> bool:
+        """True only if `cache_blocks(request, num_tokens, ...)` provably has no
+        effect. Pure reads. Conservative default: never."""
+        return False
+
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
         return None
@@ -890,6 +902,19 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+
+    def cache_blocks_is_noop(self, request: Request, num_tokens: int) -> bool:
+        # Exact class only: subclasses may override cache_blocks.
+        if type(self) is not FullAttentionManager:
+            return False
+        if self.block_size != self.block_pool.hash_block_size:
+            return False  # partial-tail registration may act
+        if not self._prefix_cacheable:
+            return True
+        return self.num_cached_block.get(request.request_id, 0) >= (
+            min(num_tokens, len(request.block_hashes) * self.block_pool.hash_block_size)
+            // self.block_size
+        )
 
     @classmethod
     def find_longest_cache_hit(
@@ -2385,6 +2410,25 @@ class MambaManager(SingleTypeKVCacheManager):
                 # Hold one common-boundary state; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
+        if HOSTOPT_ALLOC_FAST and self.prefix_caching:
+            # Exact no-op test for everything below: pure reads, no writes
+            # (part 1 above already ran unchanged). Fall through otherwise.
+            blocks = self.req_to_blocks.get(request_id)
+            if blocks is not None:
+                skipped = processed_computed_tokens - 1
+                # base part: _remove_blocks_in_range(0, min(skipped//bs, n))
+                # does nothing iff max(0, retired) >= min(that, len(blocks)).
+                if skipped <= 0 or self._num_retired_blocks.get(
+                    request_id, 0
+                ) >= min(skipped // self.block_size, len(blocks)):
+                    lsbi = self.last_state_block_idx.get(request_id)
+                    if (
+                        lsbi is None
+                        or lsbi == self._decode_resume_blocks.get(request_id)
+                        or lsbi >= cdiv(processed_computed_tokens, self.block_size) - 1
+                        or blocks[lsbi] == self._null_block
+                    ):
+                        return
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
         )
@@ -2521,6 +2565,34 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             blocks_allocated = request_id in self._allocated_block_reqs
             req_blocks = self.req_to_blocks[request_id]
+            if (
+                HOSTOPT_ALLOC_FAST
+                and not new_computed_blocks
+                and total_computed_tokens <= num_local_computed_tokens
+            ):
+                # Steady-state specialisation of the generic path below with
+                # no new hit blocks (so no evictable blocks, no partial local
+                # hit, no external blocks): pure arithmetic, same result.
+                num_table_new_blocks = max(num_required_blocks - len(req_blocks), 0)
+                if num_table_new_blocks > 0:
+                    num_table_new_blocks = min(
+                        num_table_new_blocks,
+                        1 if blocks_allocated else 1 + self.num_speculative_blocks,
+                    )
+                if request_id in self._partial_hit_reqs:
+                    num_table_new_blocks += 1
+                if self.has_prefill_checkpoint_blocks and (
+                    self._select_prefill_checkpoint(
+                        total_computed_tokens,
+                        num_tokens,
+                        prefill_end,
+                        num_prompt_tokens,
+                        retention_interval,
+                    )
+                    > 0
+                ):
+                    num_table_new_blocks += 1
+                return num_table_new_blocks
             num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
             num_external_blocks = 0
             if total_computed_tokens > num_local_computed_tokens and not req_blocks:
@@ -2589,6 +2661,15 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
+            if (
+                HOSTOPT_ALLOC_FAST
+                and num_required_blocks <= len(req_blocks)
+                and request_id not in self._partial_hit_reqs
+            ):
+                # Nothing to relocate/allocate and no pending CoW: the generic
+                # path below only records the request as allocated.
+                self._allocated_block_reqs.add(request_id)
+                return []
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
             prev_block_len = len(req_blocks)
@@ -2839,6 +2920,22 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        if HOSTOPT_ALLOC_FAST:
+            if self.cache_blocks_is_noop(request, num_tokens):
+                return
+            if self.prefix_caching and self.num_cached_block.get(
+                request.request_id, 0
+            ) >= (
+                min(
+                    num_tokens,
+                    len(request.block_hashes) * self.block_pool.hash_block_size,
+                )
+                // self.block_size
+            ):
+                # Base caching is a no-op (and the boundary-recording loop
+                # needs after > before): only the partial-tail hook can act.
+                self._cache_partial_tail_block(request, num_tokens)
+                return
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
@@ -2860,6 +2957,20 @@ class MambaManager(SingleTypeKVCacheManager):
                     if block.is_null or block.block_hash is None:
                         continue
                     self._record_cached_boundary(request.request_id, block)
+
+    def cache_blocks_is_noop(self, request: Request, num_tokens: int) -> bool:
+        if type(self) is not MambaManager:
+            return False
+        if self.num_cached_block.get(request.request_id, 0) < (
+            min(num_tokens, len(request.block_hashes) * self.block_pool.hash_block_size)
+            // self.block_size
+        ):
+            return False
+        if not self.prefix_caching:
+            return True
+        # _cache_partial_tail_block returns None before any write when the
+        # token count is not hash-block aligned.
+        return num_tokens <= 0 or num_tokens % self.block_pool.hash_block_size != 0
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int

@@ -27,6 +27,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     get_kv_cache_kind,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    HOSTOPT_ALLOC_FAST as _HOSTOPT_ALLOC_FAST,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -767,8 +770,12 @@ class KVCacheManager:
         if delay_cache_blocks:
             return self.create_kv_cache_blocks(new_blocks)
 
-        for mgr in self.coordinator.single_type_managers:
-            if isinstance(mgr, MambaManager):
+        for mgr in (
+            self.coordinator._hostopt_mamba_managers
+            if _HOSTOPT_ALLOC_FAST
+            else self.coordinator.single_type_managers
+        ):
+            if _HOSTOPT_ALLOC_FAST or isinstance(mgr, MambaManager):
                 mgr.prepare_prefill_checkpoint(
                     request=request,
                     total_computed_tokens=num_local_computed_tokens

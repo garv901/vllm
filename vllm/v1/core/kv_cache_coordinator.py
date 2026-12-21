@@ -19,6 +19,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SparseSlidingWindowManager,
     create_single_type_manager,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    HOSTOPT_ALLOC_FAST as _HOSTOPT_ALLOC_FAST,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
@@ -152,6 +155,25 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        # HOSTOPT_ALLOC_FAST: per-group dispatch kind, resolved once (the
+        # isinstance/abc checks in the per-request loops are loop-invariant).
+        # 0 = other, 1 = cross-attention, 2 = mamba, 3 = sparse sliding window.
+        self._hostopt_kinds = tuple(
+            1
+            if isinstance(m, CrossAttentionManager)
+            else 2
+            if isinstance(m, MambaManager)
+            else 3
+            if isinstance(m, SparseSlidingWindowManager)
+            else 0
+            for m in self.single_type_managers
+        )
+        self._hostopt_indexed = tuple(
+            zip(self._hostopt_kinds, self.single_type_managers)
+        )
+        self._hostopt_mamba_managers = tuple(
+            m for k, m in self._hostopt_indexed if k == 2 and m.prefix_caching
+        )
 
     def get_num_blocks_to_allocate(
         self,
@@ -198,6 +220,20 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
+        if _HOSTOPT_ALLOC_FAST:
+            return self._get_num_blocks_to_allocate_fast(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap,
+                prefill_end,
+                num_prompt_tokens,
+                reachable_boundaries,
+            )
         num_blocks_to_allocate = 0
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
@@ -242,6 +278,73 @@ class KVCacheCoordinator(ABC):
                     ),
                 )
         return num_blocks_to_allocate
+
+    def _get_num_blocks_to_allocate_fast(
+        self,
+        request_id,
+        num_tokens,
+        new_computed_blocks,
+        num_encoder_tokens,
+        total_computed_tokens,
+        num_local_computed_tokens,
+        num_tokens_main_model,
+        apply_admission_cap,
+        prefill_end,
+        num_prompt_tokens,
+        reachable_boundaries,
+    ) -> int:
+        # Same dispatch as the generic loop with the kinds precomputed.
+        total = 0
+        i = 0
+        for kind, manager in self._hostopt_indexed:
+            if kind == 2:
+                total += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=num_prompt_tokens,
+                    retention_interval=self.retention_interval,
+                )
+            elif kind == 1:
+                total += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_encoder_tokens,
+                    [],
+                    0,
+                    0,
+                    num_encoder_tokens,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            elif kind == 3:
+                total += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    reachable_boundaries=reachable_boundaries,
+                )
+            else:
+                total += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                )
+            i += 1
+        return total
 
     def allocate_new_computed_blocks(
         self,
@@ -323,6 +426,27 @@ class KVCacheCoordinator(ABC):
             The new allocated blocks.
 
         """
+        if _HOSTOPT_ALLOC_FAST:
+            out = []
+            for kind, manager in self._hostopt_indexed:
+                if kind == 3:
+                    out.append(
+                        manager.allocate_new_blocks(
+                            request_id,
+                            num_tokens,
+                            num_tokens_main_model,
+                            reachable_boundaries=reachable_boundaries,
+                        )
+                    )
+                else:
+                    out.append(
+                        manager.allocate_new_blocks(
+                            request_id,
+                            num_encoder_tokens if kind == 1 else num_tokens,
+                            num_tokens_main_model,
+                        )
+                    )
+            return tuple(out)
         return tuple(
             manager.allocate_new_blocks(
                 request_id,
@@ -353,11 +477,32 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
+        num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
+        if _HOSTOPT_ALLOC_FAST:
+            boundaries = None
+            for manager in self.single_type_managers:
+                if not manager.enable_caching:
+                    continue
+                if manager.cache_blocks_is_noop(request, num_cacheable_tokens):
+                    continue
+                if boundaries is None:
+                    boundaries = replay_boundaries(
+                        request.num_prompt_tokens,
+                        num_hash_lookahead_tokens=(
+                            self.block_pool.num_hash_lookahead_tokens
+                        ),
+                    )
+                manager.cache_blocks(
+                    request,
+                    num_cacheable_tokens,
+                    retention_interval=self.retention_interval,
+                    replay_boundaries=boundaries,
+                )
+            return
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
-        num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
             if not manager.enable_caching:
                 continue

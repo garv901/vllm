@@ -3,6 +3,7 @@
 """Backend for GatedDeltaNet attention."""
 
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -148,6 +149,11 @@ class GDNAttentionBackend(AttentionBackend):
         return True
 
 
+# HOSTOPT_GDN_SLICE=1: when spec and non-spec tokens each form one contiguous
+# block of the batch, expose them as slices (views) instead of gather indices.
+_HOSTOPT_GDN_SLICE = os.environ.get("HOSTOPT_GDN_SLICE", "0") == "1"
+
+
 @dataclass
 class GDNAttentionMetadata:
     num_prefills: int
@@ -181,6 +187,9 @@ class GDNAttentionMetadata:
     spec_sequence_masks_cpu: torch.Tensor | None = None  # shape: [batch,]
     spec_token_indx: torch.Tensor | None = None
     non_spec_token_indx: torch.Tensor | None = None
+    # (spec_start, spec_end, non_spec_start, non_spec_end) token ranges, set
+    # only when both groups are contiguous in the batch (HOSTOPT_GDN_SLICE).
+    token_split: tuple[int, int, int, int] | None = None
 
     num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
     uniform_spec_sequence_length: int | None = None  # None for ragged batches
@@ -460,6 +469,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
 
         uniform_spec_sequence_length = None
+        token_split: tuple[int, int, int, int] | None = None
         spec_sequence_masks_cpu: torch.Tensor | None = None
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
             spec_sequence_masks = None
@@ -589,6 +599,35 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
                 non_spec_token_indx = index[:num_non_spec_tokens]
                 spec_token_indx = index[num_non_spec_tokens:]
+
+                if _HOSTOPT_GDN_SLICE:
+                    # Host-only check (CPU tensors, no GPU sync): rows with
+                    # tokens must be [non-spec*, spec*] or [spec*, non-spec*].
+                    # Then the stable-argsort gather indices are exactly two
+                    # aranges, i.e. plain slices.
+                    nz_rows = query_lens_cpu > 0
+                    row_mask = spec_sequence_masks_cpu[nz_rows]
+                    n_spec_tok = num_spec_decode_tokens
+                    if (
+                        row_mask.numel() > 1
+                        and num_non_spec_tokens > 0
+                        and n_spec_tok > 0
+                        and int((row_mask[1:] != row_mask[:-1]).sum()) == 1
+                    ):
+                        if bool(row_mask[0]):
+                            token_split = (
+                                0,
+                                n_spec_tok,
+                                n_spec_tok,
+                                n_spec_tok + num_non_spec_tokens,
+                            )
+                        else:
+                            token_split = (
+                                num_non_spec_tokens,
+                                num_non_spec_tokens + n_spec_tok,
+                                0,
+                                num_non_spec_tokens,
+                            )
 
                 spec_state_indices_tensor = block_table_tensor[
                     spec_sequence_masks_cpu, : self.num_spec + 1
@@ -877,6 +916,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_sequence_masks_cpu=spec_sequence_masks_cpu,
             spec_token_indx=spec_token_indx,
             non_spec_token_indx=non_spec_token_indx,
+            token_split=token_split,
             num_accepted_tokens=num_accepted_tokens,
             uniform_spec_sequence_length=uniform_spec_sequence_length,
             write_pos_d=write_pos_d,

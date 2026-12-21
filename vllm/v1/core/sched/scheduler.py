@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -100,6 +102,31 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+# Host-overhead experiments. Each gate is read once at import; unset == the
+# original behaviour exactly.
+#   HOSTOPT_SCHED_FAST=1  semantics-preserving per-step/per-request shortcuts.
+#   HOSTOPT_STATS_LITE=1  emit SchedulerStats every HOSTOPT_STATS_LITE_EVERY
+#                         steps (default 8), carrying spec-decode counters.
+_HOSTOPT_SCHED_FAST = os.environ.get("HOSTOPT_SCHED_FAST", "0") == "1"
+_HOSTOPT_STATS_LITE = os.environ.get("HOSTOPT_STATS_LITE", "0") == "1"
+_HOSTOPT_STATS_LITE_EVERY = max(
+    1, int(os.environ.get("HOSTOPT_STATS_LITE_EVERY", "8"))
+)
+
+
+def _merge_spec_stats(dst: SpecDecodingStats, src: SpecDecodingStats) -> None:
+    dst.num_drafts += src.num_drafts
+    dst.num_draft_tokens += src.num_draft_tokens
+    dst.num_verified_tokens += src.num_verified_tokens
+    dst.num_accepted_tokens += src.num_accepted_tokens
+    for d, s_ in (
+        (dst.num_accepted_tokens_per_pos, src.num_accepted_tokens_per_pos),
+        (dst.num_draft_tokens_per_pos, src.num_draft_tokens_per_pos),
+        (dst.num_verified_tokens_per_pos, src.num_verified_tokens_per_pos),
+    ):
+        for i, v in enumerate(s_):
+            d[i] += v
 
 
 class Scheduler(SchedulerInterface):
@@ -876,6 +903,15 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        # HOSTOPT_SCHED_FAST: a nullcontext is reentrant, so one instance can
+        # serve every request instead of building one per request.
+        alloc_scope_reuse = None
+        if _HOSTOPT_SCHED_FAST:
+            _scope = record_function_or_nullcontext("schedule: allocate_slots")
+            if type(_scope) is contextlib.nullcontext:
+                alloc_scope_reuse = _scope
+        fast_nspt = self.num_sampled_tokens_per_step
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -883,7 +919,19 @@ class Scheduler(SchedulerInterface):
             if input_budget <= draft_slots:
                 break
 
-            if self._needs_no_more_steps(request):
+            if _HOSTOPT_SCHED_FAST:
+                # Inlined _needs_no_more_steps (same expression).
+                _nop = request.num_output_placeholders
+                no_more_steps = (
+                    _nop > 0
+                    and request.num_computed_tokens
+                    + (1 + max(1, request.num_output_placeholder_steps * fast_nspt))
+                    - _nop
+                    >= request.num_prompt_tokens + request.max_tokens
+                )
+            else:
+                no_more_steps = self._needs_no_more_steps(request)
+            if no_more_steps:
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the in-flight steps reach request.max_tokens. We don't schedule
                 # partial draft tokens since this prevents uniform decode optimizations.
@@ -993,7 +1041,11 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Schedule newly needed KV blocks for the request.
-            with record_function_or_nullcontext("schedule: allocate_slots"):
+            with (
+                alloc_scope_reuse
+                if alloc_scope_reuse is not None
+                else record_function_or_nullcontext("schedule: allocate_slots")
+            ):
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
@@ -2122,6 +2174,9 @@ class Scheduler(SchedulerInterface):
         # 3. If some tokens (e.g. spec tokens) are rejected later, the number of
         #    computed tokens will be adjusted in update_from_output.
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        if _HOSTOPT_SCHED_FAST:
+            self._update_after_schedule_fast(scheduler_output)
+            return
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
             request = self.requests[req_id]
             request.num_computed_tokens += num_scheduled_token
@@ -2147,6 +2202,34 @@ class Scheduler(SchedulerInterface):
         # Clear the finished and preempted request IDs.
         # NOTE: We shouldn't just clear() here because it will also affect
         # the scheduler output.
+        self.finished_req_ids = set()
+        self.reset_preempted_req_ids = set()
+
+    def _update_after_schedule_fast(self, scheduler_output: SchedulerOutput) -> None:
+        """Same effects as the loop in _update_after_schedule, with attribute
+        and method lookups hoisted out of the per-request loop."""
+        requests = self.requests
+        defer_block_free = self.defer_block_free
+        sched_step_seq = self.sched_step_seq
+        discard_prefill = self._inflight_prefills.discard
+        has_structured = scheduler_output.has_structured_output_requests
+        for req_id, n in scheduler_output.num_scheduled_tokens.items():
+            request = requests[req_id]
+            num_computed = request.num_computed_tokens + n
+            request.num_computed_tokens = num_computed
+            request.num_in_flight_tokens += n
+            if defer_block_free:
+                request.last_sched_seq = sched_step_seq
+            is_prefill = num_computed < (
+                request.num_tokens + request.num_output_placeholders
+            )
+            request.is_prefill_chunk = is_prefill
+            has_structured |= request.use_structured_output and not is_prefill
+            if not is_prefill:
+                discard_prefill(request)
+            if request.has_encoder_inputs:
+                self._free_encoder_inputs(request)
+        scheduler_output.has_structured_output_requests = has_structured
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
 
@@ -2734,6 +2817,10 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        # HOSTOPT_SCHED_FAST: spec-decode counters are histogrammed per step and
+        # folded into SpecDecodingStats once, instead of per request.
+        fast_spec = _HOSTOPT_SCHED_FAST and self.collect_stats
+        spec_hist: dict[tuple[int, int, int], int] = {}
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -2798,12 +2885,16 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
 
-                spec_decoding_stats = self.make_spec_decoding_stats(
-                    spec_decoding_stats,
-                    num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_verified_tokens=num_verified,
-                )
+                if fast_spec:
+                    key = (num_draft_tokens, num_accepted, num_verified)
+                    spec_hist[key] = spec_hist.get(key, 0) + 1
+                else:
+                    spec_decoding_stats = self.make_spec_decoding_stats(
+                        spec_decoding_stats,
+                        num_draft_tokens=num_draft_tokens,
+                        num_accepted_tokens=num_accepted,
+                        num_verified_tokens=num_verified,
+                    )
                 if request.spec_decode_metrics is not None:
                     request.spec_decode_metrics.observe(
                         num_draft_tokens=num_draft_tokens,
@@ -2993,6 +3084,9 @@ class Scheduler(SchedulerInterface):
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
 
+        if spec_hist:
+            spec_decoding_stats = self._fold_spec_hist(spec_hist, spec_decoding_stats)
+
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.
         if stopped_running_reqs:
@@ -3134,6 +3228,30 @@ class Scheduler(SchedulerInterface):
                     )
             finished_req_ids.clear()
 
+        if _HOSTOPT_STATS_LITE and self.collect_stats:
+            # Carry spec-decode counters over the steps whose SchedulerStats is
+            # skipped, so cumulative /metrics counters stay exact.
+            if spec_decoding_stats is not None:
+                carry = self._lite_spec_carry
+                if carry is None:
+                    self._lite_spec_carry = spec_decoding_stats
+                else:
+                    _merge_spec_stats(carry, spec_decoding_stats)
+            self._lite_step += 1
+            must_emit = (
+                self._lite_step % _HOSTOPT_STATS_LITE_EVERY == 0
+                or kv_connector_stats is not None
+                or ec_connector_stats is not None
+                or perf_stats is not None
+                or cudagraph_stats is not None
+                or bool(model_runner_output.iteration_records)
+                or not self.running  # flush carried counters when going idle
+            )
+            if not must_emit:
+                return engine_core_outputs
+            spec_decoding_stats = self._lite_spec_carry
+            self._lite_spec_carry = None
+
         if (
             stats := self.make_stats(
                 spec_decoding_stats,
@@ -3152,6 +3270,30 @@ class Scheduler(SchedulerInterface):
             eco.scheduler_stats = stats
 
         return engine_core_outputs
+
+    def _fold_spec_hist(
+        self,
+        hist: dict[tuple[int, int, int], int],
+        stats: SpecDecodingStats | None,
+    ) -> SpecDecodingStats:
+        """Equivalent to calling observe_draft_stats_per_req once per request
+        for every (draft, accepted, verified) key, `count` times."""
+        if stats is None:
+            stats = SpecDecodingStats.new(self.num_spec_tokens)
+        n_pos = stats.num_spec_tokens
+        for (n_draft, n_acc, n_ver), count in hist.items():
+            assert n_acc <= n_pos
+            stats.num_drafts += count
+            stats.num_draft_tokens += n_draft * count
+            stats.num_accepted_tokens += n_acc * count
+            stats.num_verified_tokens += n_ver * count
+            for i in range(n_ver):
+                stats.num_verified_tokens_per_pos[i] += count
+            for i in range(n_acc):
+                stats.num_accepted_tokens_per_pos[i] += count
+            for i in range(n_draft):
+                stats.num_draft_tokens_per_pos[i] += count
+        return stats
 
     def _publish_ec_events(self, ec_events: list[ECCacheEvent]) -> None:
         """Publish EC events together with the ones queued by the EC connector."""
@@ -3354,6 +3496,9 @@ class Scheduler(SchedulerInterface):
             }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
+        if _HOSTOPT_SCHED_FAST and not self._pending_encoder_input_ids:
+            # Every iteration below would `continue` on an empty `pending`.
+            return updates
         for req_id in scheduled:
             request = self.requests[req_id]
             pending = self._pending_encoder_input_ids.get(req_id)
@@ -3860,6 +4005,9 @@ class Scheduler(SchedulerInterface):
         # An idle engine does not call `update_from_output`, so publish the
         # queued `AllECCleared` here instead of on the next request.
         self._publish_ec_events(self.encoder_cache_manager.take_events())
+
+    _lite_spec_carry: SpecDecodingStats | None = None
+    _lite_step: int = 0
 
     def make_stats(
         self,

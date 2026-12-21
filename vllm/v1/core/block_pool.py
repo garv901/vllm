@@ -732,6 +732,8 @@ class BlockPool:
         if self.enable_caching:
             if self.metrics_collector:
                 for block in ret:
+                    if self.evict_policy is not None and block.block_hash is not None:
+                        self._count_policy_eviction(block)
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1

@@ -740,7 +740,7 @@ def gdn_replayssm_verify(
     )
 
     variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
-    if variant[0] == "fp32" and gdn_replayssm_verify_cuda.supported(
+    if gdn_replayssm_verify_cuda.supported(
         state, d_cache, k_cache, g_cache, mixed_qkv, a, b, out, T, logical_window
     ):
         gdn_replayssm_verify_cuda.gdn_replayssm_verify_cuda(

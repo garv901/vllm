@@ -97,26 +97,35 @@ Offloading the KV cache to host memory does fix the collapse (192 sessions: 1,11
 | fp16 state cache, 24 fixed prompts | not bit-exact: mean logprob difference 0.067, no response fully identical |
 | GSM8K, 1,319 questions, 3 runs each | fp32 87.0%, CUDA fp16 87.2%; difference +0.20 points, 95% interval −0.96 to +1.34 |
 | GSM8K, Triton fp16, 2 runs | 85.4% and 86.4%. The first is lower than its paired fp32 run by 1.8 points (interval −3.7 to +0.1) |
+| CUDA fp16 kernel against an fp64 reference, simulated stream of 1,757 steps | passes on realistic data (worst row error 0.35%). On random data the worst row error is 1.18%, just over our 1% limit; the mean is 0.17%. The Triton fp16 kernel reaches 37% on the same random stream |
 | Accepted draft length | unchanged: 3.25 on GSM8K, 2.5 on ShareGPT |
 
 Two fp32 runs also give different text for most GSM8K questions, because batching changes rounding. GSM8K prompts are short, so this check says little about long contexts.
 
 ## What was checked on this exact branch
 
-The changes were developed and measured on separate branches. This branch puts them together, and that combination had not been run before.
+The changes were developed and measured on separate branches. These runs use everything together (arm ALL: all kernels, the bug fix, the host settings and the `HOSTOPT_*` fast paths; arm ALL_P1CA adds the cache policy). Data: `data/combined_branch.csv`.
 
-- Compile and bug-fix test: all modules in `vllm/v1` and the Mamba layers compile, and the test for the bug fix passes (2 of 2).
-- Core unit tests (scheduler, KV cache, prefix cache), run on a machine without a visible GPU. 577 of these tests fail there on the unmodified base commit as well, so they say nothing about this branch.
+| Run | Base commit | This branch | Separate build, from above |
+|---|---:|---:|---:|
+| ShareGPT, 512 requests, same job | 16,490 | **24,530 (+49%)** | 23,776 |
+| Agentic, 128 sessions, two 300 s runs | not rerun | 3,857 and 3,688 | 3,636 |
+| Agentic, 192 sessions, P1CA, after 300 s | not rerun | 2,184 | 1,953 |
 
-| Configuration | Passed | Failures that the base commit does not have |
-|---|---:|---|
-| Base commit | 528 | |
-| This branch, default settings | 541 (13 tests are new) | none |
-| + `HOSTOPT_SCHED_FAST`, `_ALLOC_FAST`, `_GDN_SLICE` | 539 | 2: one test, in two files, builds a scheduler without running its constructor, so an attribute is missing |
-| + `VLLM_EVICT_POLICY=protect` alone | 537 | 4: they assert plain LRU eviction order, which this policy changes on purpose |
-| All of these flags | 535 | the same 6 |
+- **ShareGPT ran twice, and the first attempt was slower:** 13,276 for the base commit and 20,430 for this branch (+54%). Both servers were starting on fresh worktrees and stalled for 20 to 30 s when the load began, then reached their usual speed. We did not establish the cause; kernels compiled on first use are one candidate. The table shows the second attempt.
+- **Crash case:** agentic at 32 sessions, two runs, no crash and no errors.
+- **Bug fix:** 0 wrong completions in 2,474 full prefix hits, and 0 in 2,624 control requests.
+- **Kernels, 512 requests:** 559 µs (Triton fp32, base), 258 µs (CUDA fp32), 345 µs (Triton fp16), 183 µs (CUDA fp16). Materialize with no active request: 4,203 → 34 µs. The 52 kernel tests pass with the CUDA and the Triton kernels.
+- **GSM8K was not repeated on this branch.** The fp16 kernels are the same code as in the GSM8K runs.
 
-- GPU: runs of the whole branch (arms ALL and ALL_P1CA) are queued. Until their results are listed here, treat the combination as untested on a GPU.
+Core unit tests (scheduler, KV cache, prefix cache), on a machine with a GPU:
+
+| Configuration | Passed | Failed | Failures that the base commit does not have |
+|---|---:|---:|---|
+| Base commit | 1,102 | 3 | |
+| This branch, default settings | 1,115 (13 tests are new) | 3 | none |
+| + `HOSTOPT_SCHED_FAST`, `_ALLOC_FAST`, `_GDN_SLICE` | 1,113 | 5 | 2: one test, in two files, builds a scheduler without running its constructor, so an attribute is missing |
+| + `VLLM_EVICT_POLICY=protect` as well | 1,109 | 9 | the same 2, plus 4 that assert plain LRU eviction order, which this policy changes on purpose |
 
 ## Limits
 

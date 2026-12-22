@@ -53,7 +53,7 @@ cd qwen4_repro && cp env.example.sh env.sh && $EDITOR env.sh
 ./make_engines.sh
 ```
 
-aiperf downloads both datasets on first use: ShareGPT (`--public-dataset sharegpt`) and the agentic coding trace [`semianalysisai/cc-traces-weka-062126`](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126). The CUDA verify kernel is compiled on first use; the first start on a machine takes longer.
+aiperf downloads both datasets on first use: ShareGPT (`--public-dataset sharegpt`) and the agentic coding trace [`semianalysisai/cc-traces-weka-062126`](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126). The CUDA verify kernel is compiled on first use; the first start on a machine takes longer. Repeat the first measurement of a new engine: in our check, the first ShareGPT run of a fresh worktree stalled at the start and came out about 20% low.
 
 Every run script starts its own server, checks that it imports the intended worktree and that the worktree is clean, runs 24 fixed prompts, checks that the CUDA kernel loaded where the arm needs it, and stops the server at the end. Commands, commit and server log are saved with the results in `$RUNS_DIR`.
 
@@ -145,3 +145,5 @@ Output tokens/s per GPU, then tokens/s per user in parentheses (mean for ShareGP
 | Verify kernel, 512 requests | Triton fp32 (base) | + FMA chains | CUDA fp32 | Triton fp16 | CUDA fp16 |
 |---|---:|---:|---:|---:|---:|
 | µs per launch | 548 | 516 | 258 | 346 | 184 |
+
+This whole branch, everything on: ALL gives 24,530 tok/s on ShareGPT c512 (P in the same job: 16,490) and 3,688 to 3,857 on agentic c128. ALL_P1CA gives 2,184 on agentic c192 after 300 s.

@@ -12,6 +12,7 @@
 | `half_cache_test.json` | Instrumented c128 run with half the cache blocks, against c128 and c192 with all blocks |
 | `kernels.json` | Kernel times, hardware counters, memory model, ShareGPT length histogram |
 | `gsm8k.csv` | GSM8K accuracy per run |
+| `combined_branch.csv` | Check runs of this whole branch (arms ALL and ALL_P1CA, with P as the control) |
 
 `job` columns are scheduler job numbers and only tell runs apart.
 The arm `P1CAWR` in `policy_runs_all.csv` and `policy_results_agg.csv` is P1CA plus a mechanism that is not in this branch (rebuilding a lost GDN state from the last tokens).

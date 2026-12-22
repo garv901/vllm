@@ -1,0 +1,10 @@
+arm,workload,conc,run,window_s,tok_s_gpu,tok_s_user_p50,ttft_p50_ms,ttft_p99_ms,prefix_hit,requests,errors,note
+P,sharegpt,512,1,full,13276,31.5,240,8783,0,8192,0,first start of this build; stall at the start of the load
+ALL,sharegpt,512,1,full,20430,48.8,214,13438,0.074,8192,0,first start of this build; stall at the start of the load
+P,sharegpt,512,2,full,16490,34.3,219,670,0,8192,0,same job as the ALL repeat
+ALL,sharegpt,512,2,full,24530,51.1,208,505,0.070,8192,0,
+ALL,agentic,32,1,300,1389,351.5,85,16584,0.902,1023,0,first load on this server
+ALL,agentic,32,2,300,1532,407.0,64,172,0.987,1100,0,
+ALL,agentic,128,1,300,3857,91.1,270,35422,0.878,2645,0,
+ALL,agentic,128,2,300,3688,90.1,303,44476,0.869,2568,0,
+ALL_P1CA,agentic,192,1,after 300 of 1200,2184,17.6,1223,,0.676,4223,0,25 client connection timeouts at second 31 are outside this window

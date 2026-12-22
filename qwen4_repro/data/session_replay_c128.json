@@ -1,0 +1,151 @@
+{
+ "causes": {
+  "0-60": {
+   "n": 215,
+   "wait_p50": 13.2,
+   "waiting_p50": 82,
+   "shares": {
+    "first_turn": 0.9861343699935423,
+    "new_text": 0.001349666340516033,
+    "hit": 0.012515963665941685
+   }
+  },
+  "60-120": {
+   "n": 461,
+   "wait_p50": 0.3,
+   "waiting_p50": 1,
+   "shares": {
+    "first_turn": 0.06292458331726167,
+    "new_text": 0.11224237429438999,
+    "hit": 0.8145675409273857,
+    "lost_in_queue": 0.0,
+    "no_usable_state_at_prev_finish": 0.009444261344085632,
+    "lost_before_arrival": 0.0008212401168770114
+   }
+  },
+  "120-180": {
+   "n": 547,
+   "wait_p50": 0.1,
+   "waiting_p50": 0,
+   "shares": {
+    "new_text": 0.0854861821740209,
+    "hit": 0.876429526837244,
+    "first_turn": 0.013613304637655905,
+    "lost_in_queue": 0.000843827115554458,
+    "no_usable_state_at_prev_finish": 0.004986251137367252,
+    "lost_before_arrival": 0.018640908098157574
+   }
+  },
+  "180-240": {
+   "n": 478,
+   "wait_p50": 0.1,
+   "waiting_p50": 0,
+   "shares": {
+    "new_text": 0.060877897740365935,
+    "hit": 0.8965232418631544,
+    "first_turn": 0.008906346368377529,
+    "lost_in_queue": 0.0021597765402629593,
+    "no_usable_state_at_prev_finish": 0.00424756052918382,
+    "lost_before_arrival": 0.027285176958655386
+   }
+  },
+  "240-300": {
+   "n": 483,
+   "wait_p50": 0.0,
+   "waiting_p50": 0,
+   "shares": {
+    "first_turn": 0.022088855310231113,
+    "new_text": 0.052801569828211645,
+    "hit": 0.8868975402382064,
+    "lost_in_queue": 0.0,
+    "no_usable_state_at_prev_finish": 0.0023456892541066803,
+    "lost_before_arrival": 0.03586634536924408
+   }
+  },
+  "steady": {
+   "n": 1887,
+   "wait_p50": 0.1,
+   "waiting_p50": 0,
+   "shares": {
+    "new_text": 0.047076376210217555,
+    "hit": 0.8683865266360056,
+    "first_turn": 0.022273794800982422,
+    "lost_in_queue": 0.00013265150967306418,
+    "no_usable_state_at_prev_finish": 0.0017907953805863664,
+    "lost_before_arrival": 0.05956052784320582,
+    "lost_unknown": 0.0007793276193292521
+   }
+  }
+ },
+ "validation": {
+  "returning": 3478,
+  "chain": 3155,
+  "okA": 3155,
+  "okHit": 3155,
+  "fullhit_nochain": 315
+ },
+ "scenarios": {
+  "ok": {
+   "turns": 1561,
+   "turn_share": 0.9319402985074627,
+   "lost_share": 0.01564185544768069
+  },
+  "NOT usable at arrival -> KV gone too": {
+   "turns": 101,
+   "turn_share": 0.060298507462686564,
+   "lost_share": 0.9131607335490831
+  },
+  "NOT usable at arrival -> KV left, state gone": {
+   "turns": 13,
+   "turn_share": 0.007761194029850746,
+   "lost_share": 0.07119741100323625
+  }
+ },
+ "gap_q10_25_50_75_90": [
+  0.9,
+  1.4,
+  4.9,
+  18.6,
+  86.5
+ ],
+ "wait_q10_25_50_75_90": [
+  0.0,
+  0.0,
+  0.1,
+  0.7,
+  1.5
+ ],
+ "away_q10_25_50_75_90": [
+  1.1,
+  1.9,
+  5.6,
+  19.0,
+  86.8
+ ],
+ "order": {
+  "state first": 774,
+  "state during KV": 9,
+  "KV first": 1
+ },
+ "state_freed_q": [
+  -12.4,
+  -3.5,
+  1.7,
+  7.4,
+  19.4
+ ],
+ "state_evicted_q": [
+  17.9,
+  30.0,
+  90.4,
+  103.0,
+  116.9
+ ],
+ "kv_evicted_q": [
+  99.3,
+  102.4,
+  134.4,
+  182.7,
+  233.8
+ ]
+}

@@ -1,0 +1,6 @@
+env.sh
+__pycache__/
+slurm-*.out
+!data/*.csv
+!figures/*
+!requirements/*

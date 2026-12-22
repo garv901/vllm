@@ -1,0 +1,156 @@
+{
+ "causes": {
+  "0-60": {
+   "n": 257,
+   "wait_p50": 16.2,
+   "waiting_p50": 152,
+   "shares": {
+    "first_turn": 1.0
+   }
+  },
+  "60-120": {
+   "n": 168,
+   "wait_p50": 66.5,
+   "waiting_p50": 142,
+   "shares": {
+    "first_turn": 0.6126573800585174,
+    "new_text": 0.05920946195700779,
+    "hit": 0.3119798847632313,
+    "lost_in_queue": 0.0,
+    "no_usable_state_at_prev_finish": 0.010452117966686937,
+    "lost_before_arrival": 0.005701155254556512
+   }
+  },
+  "120-180": {
+   "n": 332,
+   "wait_p50": 11.5,
+   "waiting_p50": 57,
+   "shares": {
+    "first_turn": 0.05829922884909815,
+    "new_text": 0.13001065889137658,
+    "hit": 0.6696443426141083,
+    "lost_in_queue": 0.07336429860807248,
+    "no_usable_state_at_prev_finish": 0.03199932173330821,
+    "lost_before_arrival": 0.03668214930403624
+   }
+  },
+  "180-240": {
+   "n": 174,
+   "wait_p50": 30.1,
+   "waiting_p50": 133,
+   "shares": {
+    "new_text": 0.13897610558510948,
+    "hit": 0.41999502276452866,
+    "lost_in_queue": 0.2516222571055812,
+    "no_usable_state_at_prev_finish": 0.09074462250935322,
+    "lost_before_arrival": 0.09609828755415283,
+    "first_turn": 0.0025637044812745705
+   }
+  },
+  "240-300": {
+   "n": 151,
+   "wait_p50": 47.7,
+   "waiting_p50": 160,
+   "shares": {
+    "new_text": 0.1211807535127074,
+    "hit": 0.27424599683006323,
+    "first_turn": 0.0352649935871102,
+    "lost_in_queue": 0.3931960677443075,
+    "no_usable_state_at_prev_finish": 0.03634585500157464,
+    "lost_before_arrival": 0.13976633332423705
+   }
+  },
+  "steady": {
+   "n": 811,
+   "wait_p50": 82.2,
+   "waiting_p50": 173,
+   "shares": {
+    "first_turn": 0.037358159132044114,
+    "new_text": 0.08944234449717593,
+    "hit": 0.15138992624889694,
+    "lost_in_queue": 0.5889203502104072,
+    "no_usable_state_at_prev_finish": 0.02436678395660338,
+    "lost_before_arrival": 0.10852243595487246
+   }
+  }
+ },
+ "validation": {
+  "returning": 1267,
+  "chain": 1217,
+  "okA": 1212,
+  "okHit": 1216,
+  "fullhit_nochain": 50
+ },
+ "scenarios": {
+  "NOT usable at arrival -> KV gone too": {
+   "turns": 75,
+   "turn_share": 0.1166407465007776,
+   "lost_share": 0.16761741033054622
+  },
+  "usable at arrival -> KV left, state gone": {
+   "turns": 343,
+   "turn_share": 0.5334370139968896,
+   "lost_share": 0.6934437758849731
+  },
+  "ok": {
+   "turns": 172,
+   "turn_share": 0.26749611197511663,
+   "lost_share": 0.008361334687817457
+  },
+  "usable at arrival -> KV gone too": {
+   "turns": 43,
+   "turn_share": 0.06687402799377916,
+   "lost_share": 0.11565210596233493
+  },
+  "NOT usable at arrival -> KV left, state gone": {
+   "turns": 10,
+   "turn_share": 0.015552099533437015,
+   "lost_share": 0.014925373134328358
+  }
+ },
+ "gap_q10_25_50_75_90": [
+  0.7,
+  1.1,
+  3.8,
+  100.6,
+  191.3
+ ],
+ "wait_q10_25_50_75_90": [
+  76.4,
+  79.3,
+  82.4,
+  88.6,
+  93.4
+ ],
+ "away_q10_25_50_75_90": [
+  79.2,
+  82.9,
+  94.4,
+  184.3,
+  282.5
+ ],
+ "order": {
+  "state first": 561
+ },
+ "state_freed_q": [
+  -68.6,
+  -49.8,
+  -32.0,
+  -20.1,
+  -10.3
+ ],
+ "state_evicted_q": [
+  23.0,
+  45.6,
+  63.3,
+  76.4,
+  89.5
+ ],
+ "kv_evicted_q": [
+  90.5,
+  94.6,
+  98.0,
+  102.6,
+  110.1
+ ]
+}

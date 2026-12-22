@@ -231,6 +231,8 @@ class MambaHybridModelState(DefaultModelState):
             input_batch.idx_mapping,
         )
         if replayssm is not None:
+            if input_batch.prefill_runs_as_decode_np is not None:
+                self._drop_replayssm_source_for_prefill_tails(input_batch)
             # After the pre-copy, which also reads the null block for a missing
             # source: resetting fresh slots last wins.
             replayssm.reset_new_slots(
@@ -239,6 +241,28 @@ class MambaHybridModelState(DefaultModelState):
                 dst_cols=self._mamba_state_idx_gpu,
                 num_reqs=num_reqs,
             )
+
+    def _drop_replayssm_source_for_prefill_tails(
+        self, input_batch: InputBatch
+    ) -> None:
+        """Make `reset_new_slots` also reset prompt tails that run as decode.
+
+        Such a row verifies against the ring trackers without a prefill having
+        reset them. Its state is canonical (a prefill or a prefix cache hit),
+        but the page it was copied from need not hold valid trackers: prefill
+        checkpoints write only the conv and recurrent states, so a cached block
+        keeps whatever bytes its previous owner left there.
+        """
+        assert input_batch.prefill_runs_as_decode_np is not None
+        rows = np.flatnonzero(input_batch.prefill_runs_as_decode_np)
+        if rows.size == 0:
+            return
+        rows_gpu = torch.from_numpy(rows).to(self.device, non_blocking=True)
+        # The pre-copy has consumed the source columns; the next step's align
+        # preprocess rewrites them.
+        self._mamba_src_col_gpu.index_fill_(
+            0, input_batch.idx_mapping[rows_gpu].long(), -1
+        )
 
     def prepare_attn(
         self,

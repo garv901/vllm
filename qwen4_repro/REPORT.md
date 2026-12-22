@@ -105,7 +105,17 @@ Two fp32 runs also give different text for most GSM8K questions, because batchin
 
 The changes were developed and measured on separate branches. This branch puts them together, and that combination had not been run before.
 
-- CPU: all modules in `vllm/v1` and the Mamba layers compile, and the test for the bug fix passes (2 of 2).
+- Compile and bug-fix test: all modules in `vllm/v1` and the Mamba layers compile, and the test for the bug fix passes (2 of 2).
+- Core unit tests (scheduler, KV cache, prefix cache), run on a machine without a visible GPU. 577 of these tests fail there on the unmodified base commit as well, so they say nothing about this branch.
+
+| Configuration | Passed | Failures that the base commit does not have |
+|---|---:|---|
+| Base commit | 528 | |
+| This branch, default settings | 541 (13 tests are new) | none |
+| + `HOSTOPT_SCHED_FAST`, `_ALLOC_FAST`, `_GDN_SLICE` | 539 | 2: one test, in two files, builds a scheduler without running its constructor, so an attribute is missing |
+| + `VLLM_EVICT_POLICY=protect` alone | 537 | 4: they assert plain LRU eviction order, which this policy changes on purpose |
+| All of these flags | 535 | the same 6 |
+
 - GPU: runs of the whole branch (arms ALL and ALL_P1CA) are queued. Until their results are listed here, treat the combination as untested on a GPU.
 
 ## Limits
